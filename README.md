@@ -2,7 +2,7 @@
 
 A lightweight, self-custodial desktop wallet for the **Keryx** network, available for **macOS**, **Linux**, and **Windows**. It holds your KRX, and it lets you **ask the network's AI models a question directly from the wallet**: uncensored inference, paid on-chain, answered by miners.
 
-Your keys never leave your device. The recovery phrase is encrypted at rest, and every spend is confirmed and signed locally; the wallet only talks to a Keryx node to read balances and broadcast transactions.
+Your keys never leave your device. The recovery phrase is encrypted at rest, and every spend is confirmed and signed locally. Balances and broadcasts go through a Keryx node; the inference chat also reads the explorer API at keryx-labs.com.
 
 <p align="center">
   <img src="docs/screenshots/welcome.png" alt="Keryx Wallet welcome screen" width="640">
@@ -22,12 +22,12 @@ Prebuilt binaries are attached to each [GitHub Release](../../releases):
 
 Keryx miners run open language models alongside proof-of-work, and any wallet can put a question to them. From Home, **Ask the network · AI inference** opens a chat:
 
-1. **Pick a model** from the current lineup (Qwen3.5-9B, GLM-4-9B, Gemma-4-12B, Qwen3.6-27B, Kimi-Linear-48B, all uncensored) and a token budget.
-2. **See the exact cost** before sending: the model's consensus-enforced minimum reward plus a small burned network fee, from about 1 KRX per request.
-3. **Submit.** The wallet builds an `AiRequest` transaction, locks the reward in the chain's keyless vault, signs it locally and broadcasts it. The first miner to serve the request is paid by the chain itself; nobody else can claim the reward.
-4. **Read the answer in the chat.** The wallet watches the chain for the miner's `AiResponse`, fetches the text from IPFS and renders it inline, with a link to the raw result.
+1. **Pick a model** from the eight tiers of the network: Gemma-4-26B-A4B, Inkling-2-Mini, Qwen3.8-27B TURBO, Ling-3.2-air, GLM-5.3-Flash and DeepSeek-V4.1-Flash answer in text; Kev-4B and GLiDE-9B answer **decisions** (yes / no, one option among several, or a score), returned as a probability for each option.
+2. **See the price** before sending: a fixed reward per model, from 0.5 to 4 KRX, plus a 0.3 KRX fee that is burned.
+3. **Send.** The prompt is **encrypted end to end** to the miners serving the model, and the wallet signs the `AiRequest` locally. The chain only carries ciphertext; the reward goes to a miner that answered and passed the on-chain audit.
+4. **Read the answer in the chat.** Every miner of the cohort answers, encrypted back to you. The wallet opens the answers, shows the one most miners agree on ("3 / 4 miners agree") and keeps the conversation, encrypted, in the wallet only.
 
-Requests are public: they appear on the explorer's inference livefeed. Nothing is sent unless a miner is currently serving the chosen model, and the wallet checks that on-chain before every submission. All of this goes through the wallet's node connection; no account, no API key.
+The chat searches the web for most questions (not for small talk, writing tasks, calculations or pasted code), through the keryx-labs.com relay: the search query leaves in clear, the request itself stays encrypted. When a model says it lacks current information, **Search the web and ask again** re-sends the question with results attached. Questions about Keryx get live network facts and the whitepaper. Nothing is sent unless a miner currently serves the chosen model. No account, no API key.
 
 ## Features
 
