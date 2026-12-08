@@ -1529,7 +1529,7 @@ class WalletService {
       "holder-reward"
     );
     if (!r) return null;
-    const productionRaw = r.is_miner ? jsonBig(r.production_24h_sompi) : 0n;
+    const productionRaw = r.is_miner ? jsonBig(r.production_effective_sompi ?? r.production_24h_sompi) : 0n;
     const next = r.next_bracket as Record<string, unknown> | null | undefined;
     const income = r.income as Record<string, unknown> | null | undefined;
     return {
