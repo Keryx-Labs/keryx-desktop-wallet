@@ -6,6 +6,7 @@
  * each one re-derives from the wallet key and the request's cohort seed.
  */
 
+import type { DecisionKind, DecisionOption } from "./decision";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hexToBytes } from "./privateInference";
@@ -28,7 +29,12 @@ export interface ChatMessage {
   factsBytes?: number;
   /** Web search results sent along, in prompt order. */
   sources?: { title: string; url: string }[];
+  /** Set on a decision request (H18 tiers 0 and 1): how to read its answer. */
+  decision?: { kind: DecisionKind; options: DecisionOption[] };
   status: "pending" | "answered" | "failed";
+  /** Answers that could be opened, and how many of them match the one shown. */
+  answersOpened?: number;
+  answersAgreeing?: number;
   answer?: string;
   responder?: string;
   answeredAt?: number;

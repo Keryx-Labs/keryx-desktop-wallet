@@ -10,6 +10,7 @@
 import { AiProviders, ExplorerApi, formatHashrate, MarketData, NetworkInfo } from "./explorerApi";
 import { WHITEPAPER_MD } from "./whitepaper";
 import { byteLength } from "./chatStore";
+import { lineupAt } from "./lineup";
 
 const TRIGGER =
   /(?<!\p{L})(keryx|krx|kaspa|blockdag|ghostdag|proof[- ]of[- ]model|pom|tiers?|escrow|strikes?|halving|supply|emission|wallets?|miners?|mining|hashrate|hash rate|rewards?|burn(ed|ing|s)?|roadmap|phases?|bridges?|explorer|price|market cap|exchanges?|listings?|pools?|suprnova|neuropool|daa|testnet|mainnet|whitepaper|keryxhash|kheavyhash|gpu|vram|inference|asic|coin|token|minage|mineurs?|récompenses?|émission|portefeuilles?|prix|pont|feuille de route|brûl(é|e|ée|és|ées|age)s?)(?!\p{L})/iu;
@@ -30,10 +31,12 @@ const CORE_FACTS =
   "- The coin is called Keryx; its ticker is spelled K-R-X. On the public testnet the coin has no value.\n" +
   "- Keryx is a proof-of-work BlockDAG forked from Kaspa (GHOSTDAG), about 10 blocks per second, with no premine and no token sale; 5% of each block subsidy goes to the protocol R&D treasury.\n" +
   "- Mining and AI inference are one job: every mining GPU keeps a language model resident in VRAM and proves it on every block (Proof-of-Model); ASICs cannot mine it.\n" +
-  "- Users send an AI request as an on-chain transaction paid in Keryx coins; the first miner of the model's tier to answer earns the inference reward; all fees are burned.\n" +
-  "- Private inference: the prompt is encrypted end to end to the miners of the tier; only they can read it.\n" +
-  "- Model tiers by GPU memory: tier 0 Qwen3.5-9B (8 GB), tier 1 GLM-4-9B (12 GB), tier 2 Gemma-4-12B (16 GB), tier 3 Qwen3.8-27B (24 GB), tier 4 Kimi-Linear-48B (32 GB).\n" +
-  "- Roadmap: phases 1-4 delivered (genesis, economy, multi-model oracle, Proof-of-Model); phase 5 in research (sharded large models, reproducible inference); phase 6 next (Ethereum and Solana bridges, on-chain agent API).\n" +
+  "- Users send an AI request as an on-chain transaction paid in Keryx coins; the inference reward is drawn among the miners of the model's tier who answered and passed the audit; all fees are burned.\n" +
+  "- Verifiable inference: every answer commits to its computation and is audited on-chain at random points against the model's weights; a miner that skips or fails an audit is struck, on the same ladder as a missed request.\n" +
+  "- Encrypted inference: the prompt is encrypted end to end to the miners of the tier, and the answer is encrypted back to the requester; the chain only carries ciphertext.\n" +
+  "- Model tiers by GPU memory until H18 (DAA 171,205,000, 5 December 2026): tier 0 Qwen3.5-9B (8 GB), tier 1 GLM-4-9B (12 GB), tier 2 Gemma-4-12B (16 GB), tier 3 Qwen3.8-27B (24 GB), tier 4 Kimi-Linear-48B (32 GB).\n" +
+  "- Model tiers from H18: tier 0 Kev-4B (8 GB, decisions), tier 1 GLiDE-9B (12 GB, decisions), tier 2 Gemma-4-26B-A4B (16 GB), tier 3 Inkling-2-Mini (24 GB), tier 4 Qwen3.8-27B TURBO (32 GB), tier 5 Ling-3.2-air (80 GB), tier 6 GLM-5.3-Flash (96 GB), tier 7 DeepSeek-V4.1-Flash (141 GB). Tiers below 100 % tier reward fund a tier reserve that pays tiers 5 to 7 above 100 %.\n" +
+  "- Roadmap: phases 1-4 delivered (genesis, economy, multi-model oracle, Proof-of-Model); phase 5 in progress (encrypted and verifiable inference delivered, sharded large models in progress); phase 6 next (Ethereum and Solana bridges, on-chain agent demo, model query API).\n" +
   "- Software: keryxd node, keryx-miner (NVIDIA 8 GB+, Linux, Windows, HiveOS), web wallet, desktop wallet, browser extension, mobile wallet, explorer at keryx-labs.com.\n";
 
 export interface WhitepaperSection {
@@ -161,7 +164,7 @@ export async function fetchLiveFacts(api: ExplorerApi, question: string, provide
     jobs.push(
       Promise.all([api.balance(addr), api.inferencesServed(addr).catch(() => null)])
         .then(([b, served]) => {
-          const extra = served ? `, inferences served: ${served.served}` : "";
+          const extra = served ? `, inferences answered: ${served.answered ?? served.served} (first: ${served.served})` : "";
           facts.lookups.push(`Address ${addr}: balance ${(b.balance_sompi / 1e8).toLocaleString("en-US", { maximumFractionDigits: 8 })} coins${extra}`);
         })
         .catch(() => { facts.lookups.push(`Address ${addr}: not found by the explorer`); })
@@ -188,7 +191,6 @@ export async function fetchLiveFacts(api: ExplorerApi, question: string, provide
   return facts;
 }
 
-const TIER_LABELS = ["Qwen3.5-9B (tier 0, 8 GB)", "GLM-4-9B (tier 1, 12 GB)", "Gemma-4-12B (tier 2, 16 GB)", "Qwen3.8-27B (tier 3, 24 GB)", "Kimi-Linear-48B (tier 4, 32 GB)"];
 
 /** A price the model cannot mangle: digits with a dot, then the same amount in cents. */
 function priceWords(usd: number): string {
@@ -211,7 +213,8 @@ function liveLines(f: LiveFacts): string[] {
         `block reward ${i.block_reward_krx} coins, ${i.total_blocks.toLocaleString("en-US")} blocks, ${i.total_txs.toLocaleString("en-US")} transactions.`
     );
     lines.push(
-      `Supply: ${Math.round(i.total_supply_krx).toLocaleString("en-US")} coins in circulation after burns, ` +
+      `Supply: ${Math.round(i.circulating_supply_krx ?? i.total_supply_krx).toLocaleString("en-US")} coins in circulation after burns ` +
+        `(${Math.round(i.total_supply_krx).toLocaleString("en-US")} mined), ` +
         `${Math.round(i.burned_krx).toLocaleString("en-US")} coins burned so far, max supply ${Math.round(i.max_supply_krx).toLocaleString("en-US")} coins ` +
         `(${i.mined_pct.toFixed(2)} % emitted). ${Math.round(i.total_escrow_krx).toLocaleString("en-US")} coins locked in miner escrow. ` +
         `${i.total_real_inferences.toLocaleString("en-US")} inferences served on-chain.`
@@ -232,7 +235,9 @@ function liveLines(f: LiveFacts): string[] {
   }
   const prov = f.providers;
   if (prov) {
-    const perTier = TIER_LABELS.map((label, t) => `${label}: ${new Set(prov.cohort.filter((p) => p.tier === t).map((p) => p.escrow_pubkey)).size}`);
+    const perTier = lineupAt(testnet ? "testnet" : "mainnet", f.info?.last_daa_score).map(
+      (m) => `${m.model} (tier ${m.tier}, ${m.vram} GB): ${new Set(prov.cohort.filter((p) => p.tier === m.tier).map((p) => p.escrow_pubkey)).size}`,
+    );
     lines.push(`Miners serving inference right now, by model: ${perTier.join("; ")}.`);
   }
   for (const l of f.lookups) lines.push(`Explorer: ${l}`);

@@ -298,6 +298,11 @@ function underEitherSchedule<T>(open: (schedule: KeySchedule) => T): T {
 
 /** Requester side: reads back the prompt of one of its own sealed requests from its payload. */
 export function openOwnPrompt(secret: Uint8Array, payload: Uint8Array): string {
+  return new TextDecoder().decode(openOwnPromptBytes(secret, payload));
+}
+
+/** `openOwnPrompt` without the text decoding: the prompt bytes. */
+export function openOwnPromptBytes(secret: Uint8Array, payload: Uint8Array): Uint8Array {
   const prompt = payload.subarray(AI_REQUEST_HEADER_LEN);
   if (prompt.length < REQUEST_ENVELOPE_HEADER_LEN || compareBytes(prompt.subarray(0, 4), PRIVATE_MAGIC) !== 0) {
     throw new Error("not a private-inference envelope");
@@ -311,11 +316,16 @@ export function openOwnPrompt(secret: Uint8Array, payload: Uint8Array): string {
     const promptKey = hkdf32(scheduleSalt(schedule), rootKeyOf(secret, schedule), INFO_PROMPT);
     return chacha20poly1305(promptKey, nonce, aad).decrypt(prompt.subarray(headerLen));
   });
-  return new TextDecoder().decode(plain);
+  return plain;
 }
 
 /** Requester side: opens an answer body sealed by `responderEscrowHex` for `requestIdHex`. */
 export function openResponse(secret: Uint8Array, requestIdHex: string, responderEscrowHex: string, body: Uint8Array): string {
+  return new TextDecoder().decode(openResponseBytes(secret, requestIdHex, responderEscrowHex, body));
+}
+
+/** `openResponse` without the text decoding: the answer bytes. */
+export function openResponseBytes(secret: Uint8Array, requestIdHex: string, responderEscrowHex: string, body: Uint8Array): Uint8Array {
   if (body.length < RESPONSE_ENVELOPE_HEADER_LEN + TAG_LEN || compareBytes(body.subarray(0, 4), PRIVATE_MAGIC) !== 0) {
     throw new Error("not a private-inference envelope");
   }
@@ -331,7 +341,7 @@ export function openResponse(secret: Uint8Array, requestIdHex: string, responder
         : hkdf32(KDF_SALT_V1, rootKey, INFO_RESPONSE, responder);
     return chacha20poly1305(key, nonce, aad).decrypt(body.subarray(RESPONSE_ENVELOPE_HEADER_LEN));
   });
-  return new TextDecoder().decode(splitAnswer(plain).text);
+  return splitAnswer(plain).text;
 }
 
 const TOKENS_MAGIC = new TextEncoder().encode("KXTK");

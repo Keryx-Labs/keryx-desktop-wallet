@@ -3,21 +3,25 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { wallet, formatKrx } from "../lib/wallet";
 import { useWalletState } from "../lib/useWallet";
-import { MODELS, ModelName, MIN_AI_REQUEST_PRIORITY_FEE, h14ActivationDaa, h15ActivationDaa } from "../lib/aiRequest";
+import { Select } from "../components/Select";
+import { MIN_AI_REQUEST_PRIORITY_FEE, h14ActivationDaa, h15ActivationDaa } from "../lib/aiRequest";
+import { ALL_MODELS, lineupAt, TierModel } from "../lib/lineup";
+import { decodeDecisionAnswer, DecisionKind, encodeDecisionRequest, formatDecision, parseOptions } from "../lib/decision";
+import { BLOCKED_MINOR_MESSAGE, isBlockedMinorSexual } from "../lib/contentGuard";
 import { AiProviders, explorerApi, explorerBase } from "../lib/explorerApi";
 import {
-  bytesToHex, cohortSeed, compressPrompt, deriveRequestSecret, hexToBytes, maxPrivatePromptLen, maxRequestPayloadLen, openResponse, sealRecipients, sealRequest,
+  bytesToHex, cohortSeed, compressPrompt, deriveRequestSecret, hexToBytes, maxPrivatePromptLen, maxRequestPayloadLen, openResponse, openResponseBytes, sealRecipients, sealRequest,
 } from "../lib/privateInference";
 import { byteLength, ChatMessage, composePrompt, Conversation, loadConversations, saveConversations } from "../lib/chatStore";
 import { buildKeryxContext, fetchLiveFacts, isKeryxQuestion, namesKeryx } from "../lib/keryxContext";
 import { replyLanguageLine } from "../lib/language";
 import {
-  buildWebContext, DEFAULT_WEB_ENDPOINT, isLongMessage, isSearchRequest, isWebQuestion, loadWebMode, saveWebMode, searchWeb, stripWebPrefix, WebMode,
+  admitsNoKnowledge, buildWebContext, DEFAULT_WEB_ENDPOINT, isSearchRequest, loadWebMode, saveWebMode, searchWeb, stripWebPrefix, wantsWeb, WebMode,
 } from "../lib/webSearch";
 
 const MIN_PRIORITY_FEE_SOMPI = Number(MIN_AI_REQUEST_PRIORITY_FEE);
-// Context each tier's engine is expected to hold, by tier index.
-const CONTEXT_TOKENS = [32_768, 32_768, 32_768, 32_768, 32_768];
+// Context every tier's engine is expected to hold.
+const CONTEXT_TOKENS = 32_768;
 const FLAT_CAP_TOKENS = 2_048;
 // Tokens kept free beside the prompt and the answer (chat template, tokenizer drift).
 const CONTEXT_MARGIN_TOKENS = 512;
@@ -30,10 +34,11 @@ const POLL_MS = 2_000;
 // A cohort seen this recently still counts when a fresh read comes back empty for a moment.
 const COHORT_MEMORY_MS = 5 * 60 * 1000;
 const PENDING_TIMEOUT_MS = 15 * 60 * 1000;
+// After the first answer opens, how long the other miners of the cohort get before the majority is shown.
+const MAJORITY_WAIT_MS = 5_000;
 
-// H14 lineup; the index is the tier.
-const LINEUP: ModelName[] = ["qwen3.5-9b-abliterated", "glm-4-9b-0414", "gemma-4-12b-abliterated", "qwen3.8-27b", "kimi-linear-48b"];
-const shortLabel = (name: string) => (MODELS[name as ModelName]?.label ?? name).replace(/ \(uncensored\)$/, "");
+/** Display name of a model by its API name, for messages sent under any lineup. */
+const shortLabel = (name: string) => ALL_MODELS.find((m) => m.name === name)?.model ?? name;
 
 // The models respell the ticker when it recurs in the prompt (KRC, KRIX, KRYX, KXR, KTX…); shown as KRX.
 const TICKER_RESPELLINGS = /(?<![\p{L}\d])(T?)K(?:R[A-Z]{1,2}|[A-Z]?X|[A-Z]R[A-Z]?)(?![\p{L}\d])/gu;
@@ -45,15 +50,28 @@ function normalizeTicker(text: string): string {
       KNOWN_ACRONYMS.has(word.replace(/^T/, "")) || word === `${t}KRX` ? word : `${t}KRX`,
     );
 }
-const rewardFor = (tier: number) => Number(MODELS[LINEUP[tier]].flatRewardSompi);
-const costFor = (tier: number) => rewardFor(tier) + MIN_PRIORITY_FEE_SOMPI;
-const flatCapFor = (tier: number, promptBytes: number) =>
-  Math.max(256, Math.min(FLAT_CAP_TOKENS, CONTEXT_TOKENS[tier] - Math.ceil(promptBytes / BYTES_PER_TOKEN) - 128));
-/** Prompt bytes a tier's context takes next to a full-length answer. */
-const promptBudgetFor = (tier: number) => (CONTEXT_TOKENS[tier] - FLAT_CAP_TOKENS - CONTEXT_MARGIN_TOKENS) * BYTES_PER_TOKEN;
+const rewardFor = (model: TierModel) => Math.round(model.minKrx * 1e8);
+const costFor = (model: TierModel) => rewardFor(model) + MIN_PRIORITY_FEE_SOMPI;
+const flatCapFor = (promptBytes: number) =>
+  Math.max(256, Math.min(FLAT_CAP_TOKENS, CONTEXT_TOKENS - Math.ceil(promptBytes / BYTES_PER_TOKEN) - 128));
+/** Prompt bytes the context takes next to a full-length answer. */
+const PROMPT_BUDGET = (CONTEXT_TOKENS - FLAT_CAP_TOKENS - CONTEXT_MARGIN_TOKENS) * BYTES_PER_TOKEN;
 const newId = () => bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
 const titleOf = (question: string) => (question.length > 42 ? question.slice(0, 42).trimEnd() + "…" : question);
 const krx = (sompi: number) => formatKrx(BigInt(sompi));
+
+/** Groups decisions by the chosen option, since scores differ slightly between GPUs, and chat answers by text. */
+function majorityAnswer(answers: { text: string; responder: string; choice?: number }[]): { text: string; responder: string; count: number } {
+  const group = (a: { text: string; choice?: number }) => (a.choice === undefined ? `text:${a.text.trim()}` : `choice:${a.choice}`);
+  const counts = new Map<string, number>();
+  for (const a of answers) counts.set(group(a), (counts.get(group(a)) ?? 0) + 1);
+  let best = { text: answers[0].text, responder: answers[0].responder, count: 0 };
+  for (const a of answers) {
+    const count = counts.get(group(a))!;
+    if (count > best.count) best = { text: a.text, responder: a.responder, count };
+  }
+  return best;
+}
 
 /** An answer that used most of its cap and does not end on closing punctuation was likely cut. */
 function looksTruncated(m: ChatMessage): boolean {
@@ -120,6 +138,9 @@ export function Chat({ onClose }: { onClose: () => void }) {
   const [tier, setTier] = useState(3);
   const [tierChosen, setTierChosen] = useState(false);
   const [draft, setDraft] = useState("");
+  const [decisionKind, setDecisionKind] = useState<DecisionKind>("yesno");
+  const [decisionState, setDecisionState] = useState("");
+  const [decisionOptions, setDecisionOptions] = useState("");
   const [sending, setSending] = useState(false);
   const [webMode, setWebMode] = useState<WebMode>(loadWebMode);
   const [searching, setSearching] = useState(false);
@@ -128,12 +149,19 @@ export function Chat({ onClose }: { onClose: () => void }) {
   const lastCohort = useRef<Map<number, { cohort: string[]; window: string[]; at: number }>>(new Map());
   const [nowMs, setNowMs] = useState(0);
 
+  const firstAnswerAt = useRef<Map<string, number>>(new Map());
   const conversationsRef = useRef<Conversation[]>([]);
   conversationsRef.current = conversations;
   const threadEnd = useRef<HTMLDivElement>(null);
 
   const active = useMemo(() => conversations.find((c) => c.id === activeId) ?? null, [conversations, activeId]);
   const hasPending = conversations.some((c) => c.messages.some((m) => m.status === "pending"));
+
+  // The lineup of the current era; the index is the tier.
+  const daa = w.nodeDaa != null ? Number(w.nodeDaa) : 0;
+  const lineup = lineupAt(networkId, w.nodeDaa != null ? daa : null);
+  const model = lineup[Math.min(tier, lineup.length - 1)];
+  const decision = model.decision;
 
   // ── Local history ──────────────────────────────────────────────────────────
 
@@ -169,7 +197,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
         .aiProviders()
         .then((p) => {
           setProviders(p);
-          for (let t = 0; t < LINEUP.length; t++) {
+          for (let t = 0; t < 8; t++) {
             const cohort = p.cohort.filter((x) => x.tier === t).map((x) => x.escrow_pubkey);
             if (cohort.length > 0)
               lastCohort.current.set(t, { cohort, window: p.window.filter((x) => x.tier === t).map((x) => x.escrow_pubkey), at: Date.now() });
@@ -185,13 +213,13 @@ export function Chat({ onClose }: { onClose: () => void }) {
   // Until the user picks one, follow the largest model that has miners.
   useEffect(() => {
     if (tierChosen || !providers) return;
-    for (let t = LINEUP.length - 1; t >= 0; t--) {
-      if ((minersOf(providers, t) ?? 0) > 0) {
+    for (let t = lineup.length - 1; t >= 0; t--) {
+      if (!lineup[t].decision && (minersOf(providers, t) ?? 0) > 0) {
         setTier(t);
         return;
       }
     }
-  }, [providers, tierChosen]);
+  }, [providers, tierChosen, lineup]);
 
   // ── Answers ────────────────────────────────────────────────────────────────
 
@@ -217,19 +245,45 @@ export function Chat({ onClose }: { onClose: () => void }) {
         if (responses.length > 0) {
           const secret = deriveRequestSecret(privateKeyHex, hexToBytes(message.seedHex));
           let unreadable: string | null = null;
-          let opened = false;
+          const opened: { text: string; responder: string; choice?: number }[] = [];
           for (const response of responses) {
             try {
-              const answer = openResponse(secret, message.id, response.responder_pubkey, hexToBytes(response.body));
-              patchMessage(message.id, { status: "answered", answer, responder: response.responder_pubkey, answeredAt: Date.now() });
-              opened = true;
-              break;
+              let text: string;
+              let choice: number | undefined;
+              if (message.decision) {
+                const decoded = decodeDecisionAnswer(openResponseBytes(secret, message.id, response.responder_pubkey, hexToBytes(response.body)));
+                const formatted = decoded && formatDecision(message.decision.kind, message.decision.options, decoded);
+                if (!formatted) {
+                  unreadable = "a decision answer that does not match the request";
+                  continue;
+                }
+                text = formatted;
+                choice = decoded.scores.indexOf(Math.max(...decoded.scores));
+              } else {
+                text = openResponse(secret, message.id, response.responder_pubkey, hexToBytes(response.body));
+              }
+              opened.push({ text, responder: response.responder_pubkey, choice });
             } catch {
               // A miner that could not open the request says so in a body that is not an envelope.
               unreadable = new TextDecoder().decode(hexToBytes(response.body)).slice(0, 300);
             }
           }
-          if (opened) continue;
+          if (opened.length > 0) {
+            const firstAt = firstAnswerAt.current.get(message.id) ?? Date.now();
+            firstAnswerAt.current.set(message.id, firstAt);
+            if (opened.length < message.recipients && Date.now() - firstAt < MAJORITY_WAIT_MS) continue;
+            const best = majorityAnswer(opened);
+            patchMessage(message.id, {
+              status: "answered",
+              answer: best.text,
+              responder: best.responder,
+              answeredAt: firstAt,
+              answersOpened: opened.length,
+              answersAgreeing: best.count,
+            });
+            firstAnswerAt.current.delete(message.id);
+            continue;
+          }
           if (Date.now() - message.sentAt > PENDING_TIMEOUT_MS) {
             patchMessage(message.id, { status: "failed", error: `No answer could be opened. A miner replied: ${unreadable ?? "?"}` });
           }
@@ -251,23 +305,35 @@ export function Chat({ onClose }: { onClose: () => void }) {
 
   // ── Sending ────────────────────────────────────────────────────────────────
 
-  const daa = w.nodeDaa != null ? Number(w.nodeDaa) : 0;
   const gateDaa = h14ActivationDaa(networkId);
   const gateOpen = w.nodeDaa != null && BigInt(w.nodeDaa) >= gateDaa;
-  const cost = costFor(tier);
-  const miners = minersOf(providers, tier);
+  const cost = costFor(model);
+  const miners = minersOf(providers, model.tier);
   const balance = w.balance.mature;
   const hasFunds = balance > BigInt(cost);
-  const canSend = !!walletKey && draft.trim().length > 0 && !sending && gateOpen && (miners ?? 0) > 0 && hasFunds;
+  const optionsReady = !decision || decisionKind === "yesno" || parseOptions(decisionKind, decisionOptions).length >= 2;
+  const canSend = !!walletKey && draft.trim().length > 0 && !sending && gateOpen && (miners ?? 0) > 0 && hasFunds && optionsReady;
 
-  // `override` sends a fixed question with a fixed cap (the Continue button) instead of the draft.
+  // `override` sends a fixed question instead of the draft: the Continue button, or with `retryWeb`
+  // the last question again with a web search, its answer left out of the context.
   const send = useCallback(
-    async (override?: { question: string }) => {
+    async (override?: { question: string; retryWeb?: boolean }) => {
       if (!walletKey) return;
-      const question = (override?.question ?? stripWebPrefix(draft)).trim();
-      const requestReward = rewardFor(tier);
+      const question = (override?.question ?? (decision ? draft : stripWebPrefix(draft))).trim();
+      const tier = model.tier;
+      const decisionInfo = decision && !override ? { kind: decisionKind, options: parseOptions(decisionKind, decisionOptions) } : undefined;
+      const requestReward = rewardFor(model);
       const requestCost = requestReward + MIN_PRIORITY_FEE_SOMPI;
       if (!question) return;
+      // Refused before sealing: nothing is sent and nothing is paid.
+      const guarded = decisionInfo
+        ? [question, decisionState, ...decisionInfo.options.flatMap((o) => [o.key, o.description])].join("\n")
+        : question;
+      const earlier = (conversationsRef.current.find((c) => c.id === activeId)?.messages ?? []).slice(-3).map((m) => m.question);
+      if (isBlockedMinorSexual(guarded, earlier)) {
+        setError(BLOCKED_MINOR_MESSAGE);
+        return;
+      }
       setSending(true);
       setError(null);
       try {
@@ -292,18 +358,18 @@ export function Chat({ onClose }: { onClose: () => void }) {
           }
         }
         if (cohort.length === 0) {
-          throw new Error(`No miner is serving ${shortLabel(LINEUP[tier])} right now. Nothing has been sent.`);
+          throw new Error(`No miner is serving ${model.model} right now. Nothing has been sent.`);
         }
-        const contextRoom = promptBudgetFor(tier) - 1_024;
-        if (byteLength(question) > contextRoom) {
+        const contextRoom = PROMPT_BUDGET - 1_024;
+        if (!decisionInfo && byteLength(question) > contextRoom) {
           throw new Error(
-            `This message is too long for ${shortLabel(LINEUP[tier])}: ${byteLength(question)} bytes, about ${contextRoom} fit in its context. Nothing has been sent.`,
+            `This message is too long for ${model.model}: ${byteLength(question)} bytes, about ${contextRoom} fit in its context. Nothing has been sent.`,
           );
         }
 
         let seed: Uint8Array = new Uint8Array();
         let recipients: string[] = [];
-        let tokens = FLAT_CAP_TOKENS;
+        let tokens = decisionInfo ? 0 : FLAT_CAP_TOKENS;
         let used = 0;
         let factsBlock = "";
         let sources: ChatMessage["sources"];
@@ -316,38 +382,54 @@ export function Chat({ onClose }: { onClose: () => void }) {
             seed = cohortSeed(inputs[0].transactionId, inputs[0].index);
             recipients = sealRecipients(seed, cohort, windowKeys);
             const room = maxPrivatePromptLen(recipients.length, maxRequestPayloadLen(inputs.length));
+            const sealWith = (prompt: string | Uint8Array, maxTokens: number) =>
+              sealRequest({
+                modelIdHex: model.id,
+                maxTokens,
+                inferenceRewardSompi: requestReward,
+                priorityFeeSompi: MIN_PRIORITY_FEE_SOMPI,
+                prompt,
+                recipientsHex: recipients,
+                secret: deriveRequestSecret(walletKey.privateKeyHex, seed),
+                schedule: w.nodeDaa != null && BigInt(w.nodeDaa) >= h15ActivationDaa(networkId) ? 2 : 1,
+              });
+            // A decision carries its encoded request alone: no history, no facts, no web.
+            if (decisionInfo) {
+              const bytes = encodeDecisionRequest({ kind: decisionInfo.kind, state: decisionState.trim(), instructions: question, options: decisionInfo.options });
+              if (bytes.length > room) throw new Error(`This decision is too long: ${bytes.length} bytes, about ${room} fit. Nothing has been sent.`);
+              return sealWith(bytes, 0);
+            }
             if (byteLength(question) > room && (await compressPrompt(question)).length > room) {
               throw new Error(`This message is too long: ${byteLength(question)} bytes, too large even compressed. Nothing has been sent.`);
             }
-            const history = (conversationsRef.current.find((c) => c.id === activeId)?.messages ?? [])
-              .filter((m) => m.status === "answered" && m.answer)
+            const thread = conversationsRef.current.find((c) => c.id === activeId)?.messages ?? [];
+            const retryWeb = !!override?.retryWeb;
+            const continuing = !!override && !retryWeb;
+            const history = (retryWeb ? thread.slice(0, -1) : thread)
+              .filter((m) => m.status === "answered" && m.answer && !m.decision)
               .map((m) => ({ question: m.question, answer: m.answer as string }));
             // Facts about Keryx ride along silently when the question, or the last exchange, is about it.
-            const withFacts = !override && isKeryxQuestion(question, history[history.length - 1]);
-            let promptBudget = promptBudgetFor(tier);
+            const withFacts = !continuing && isKeryxQuestion(question, history[history.length - 1]);
+            let promptBudget = PROMPT_BUDGET;
             if (withFacts) {
               const liveFacts = await fetchLiveFacts(api, question, live, info);
               factsBlock = buildKeryxContext(question, liveFacts, Math.min(FACTS_BUDGET_BYTES, promptBudget - byteLength(question) - 256));
               promptBudget -= byteLength(factsBlock);
             }
-            // Web results ride along when the question asks for them (or the user forces it); the
-            // search query leaves the wallet in clear through the relay, the request itself stays sealed.
+            // Auto mode searches every message but small talk, writing tasks, calculations and pasted
+            // material; the search query leaves the wallet in clear through the relay, the request stays sealed.
             let webBlock = "";
-            const lastMessage = conversationsRef.current.find((c) => c.id === activeId)?.messages.slice(-1)[0];
-            const threadOnWeb = !!lastMessage?.sources?.length;
+            const asked = retryWeb ? question : draft;
+            const previous = (retryWeb ? thread.slice(0, -1) : thread).filter((m) => !m.decision).slice(-1)[0];
             // A question naming Keryx is answered from the Keryx facts unless a search is asked for.
-            const keryxOnly = namesKeryx(draft) && !isSearchRequest(draft) && stripWebPrefix(draft) === draft.trim();
-            const withWeb =
-              !override &&
-              webMode !== "off" &&
-              (webMode === "on" || (!keryxOnly && (isWebQuestion(draft) || (threadOnWeb && !isLongMessage(draft)))));
+            const keryxOnly = namesKeryx(asked) && !isSearchRequest(asked) && stripWebPrefix(asked) === asked.trim();
+            const withWeb = retryWeb || (!override && webMode !== "off" && (webMode === "on" || (!keryxOnly && wantsWeb(draft))));
             if (withWeb) {
               const webCap = Math.min(WEB_BUDGET_BYTES, promptBudget - byteLength(question) - 256);
               if (webCap >= WEB_MIN_BYTES) {
                 setSearching(true);
                 try {
-                  const followUp = threadOnWeb || isSearchRequest(draft);
-                  const found = await searchWeb(draft, DEFAULT_WEB_ENDPOINT, followUp ? lastMessage?.question : undefined);
+                  const found = await searchWeb(asked, DEFAULT_WEB_ENDPOINT, previous?.question);
                   const built = buildWebContext(found, webCap);
                   webBlock = built.block;
                   if (built.sources.length > 0) sources = built.sources;
@@ -378,7 +460,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
             const tail = replyIn ? `\n\n${replyIn}` : "";
             promptBudget -= byteLength(dateLine) + byteLength(guidance) + byteLength(tail);
             const head = dateLine + factsBlock + webBlock + guidance;
-            let composed = composePrompt(history, question, promptBudget, !!override);
+            let composed = composePrompt(history, question, promptBudget, continuing);
             let prompt = head + composed.prompt + tail;
             // Past the payload room the prompt goes compressed; still too large, older exchanges give way.
             let encoded: string | Uint8Array = prompt;
@@ -387,29 +469,20 @@ export function Chat({ onClose }: { onClose: () => void }) {
               if (encoded.length <= room) break;
               if (composed.used === 0) throw new Error("This message and its context are too large even compressed. Nothing has been sent.");
               promptBudget = Math.floor(byteLength(composed.prompt) * Math.min(0.9, room / encoded.length));
-              composed = composePrompt(history, question, promptBudget, !!override);
+              composed = composePrompt(history, question, promptBudget, continuing);
               prompt = head + composed.prompt + tail;
               encoded = prompt;
             }
             used = composed.used;
-            tokens = flatCapFor(tier, byteLength(prompt));
-            return sealRequest({
-              modelIdHex: MODELS[LINEUP[tier]].modelIdHex,
-              maxTokens: tokens,
-              inferenceRewardSompi: requestReward,
-              priorityFeeSompi: MIN_PRIORITY_FEE_SOMPI,
-              prompt: encoded,
-              recipientsHex: recipients,
-              secret: deriveRequestSecret(walletKey.privateKeyHex, seed),
-              schedule: w.nodeDaa != null && BigInt(w.nodeDaa) >= h15ActivationDaa(networkId) ? 2 : 1,
-            });
+            tokens = flatCapFor(byteLength(prompt));
+            return sealWith(encoded, tokens);
           },
         });
 
         const message: ChatMessage = {
           id: txId,
           question,
-          model: LINEUP[tier],
+          model: model.name,
           maxTokens: tokens,
           costSompi: requestCost,
           sentAt: Date.now(),
@@ -419,6 +492,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
           status: "pending",
           factsBytes: byteLength(factsBlock) || undefined,
           sources,
+          decision: decisionInfo,
         };
         const now = Date.now();
         const conversationId = activeId ?? newId();
@@ -435,7 +509,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
       }
       setSending(false);
     },
-    [walletKey, draft, tier, activeId, webMode, api],
+    [walletKey, draft, model, decision, decisionKind, decisionOptions, decisionState, activeId, webMode, api],
   );
 
   const removeConversation = (id: string) => {
@@ -513,23 +587,21 @@ export function Chat({ onClose }: { onClose: () => void }) {
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-keryx-border px-4 py-2.5 text-xs">
             <label className="flex items-center gap-2 text-keryx-dim">
               Model
-              <select
-                value={tier}
-                onChange={(e) => {
-                  setTier(Number(e.target.value));
+              <Select
+                value={String(model.tier)}
+                options={lineup.map((m) => {
+                  const n = minersOf(providers, m.tier);
+                  return {
+                    value: String(m.tier),
+                    label: `${m.model}${m.decision ? " (decisions)" : ""} · ${n === null ? "…" : n === 0 ? "no miner" : `${n} miner${n > 1 ? "s" : ""}`}`,
+                  };
+                })}
+                onChange={(v) => {
+                  setTier(Number(v));
                   setTierChosen(true);
                 }}
-                className="cursor-pointer rounded-sm border border-keryx-border bg-keryx-bg px-2 py-1.5 text-keryx-mid focus:outline-none"
-              >
-                {LINEUP.map((name, t) => {
-                  const n = minersOf(providers, t);
-                  return (
-                    <option key={name} value={t}>
-                      {shortLabel(name)} · {n === null ? "…" : n === 0 ? "no miner" : `${n} miner${n > 1 ? "s" : ""}`}
-                    </option>
-                  );
-                })}
-              </select>
+                className="min-w-64"
+              />
             </label>
             <span className="ml-auto text-keryx-dim">
               <span className="text-keryx-mid">{krx(cost)} KRX</span> per message
@@ -541,7 +613,13 @@ export function Chat({ onClose }: { onClose: () => void }) {
               {!active && (
                 <div className="flex flex-col gap-3 py-16 text-center text-keryx-dim">
                   <div className="text-xl font-bold tracking-widest text-keryx-bright">ASK KERYX</div>
-                  <div>Your message is sealed to the miners of {shortLabel(LINEUP[tier])}. Only you can read the answer.</div>
+                  <div>Your message is sealed to the miners of {model.model}. Only you can read the answer.</div>
+                  {decision && (
+                    <div>
+                      {model.model} answers decisions: write the question, pick the kind of answer and list the options. It returns how likely each
+                      option is, not a text.
+                    </div>
+                  )}
                 </div>
               )}
               {active?.messages.map((m) => (
@@ -559,6 +637,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
                       <div className="text-[11px] text-keryx-dim">
                         {shortLabel(m.model)} · {krx(m.costSompi)} KRX
                         {m.answeredAt ? ` · answered in ${elapsed(m.answeredAt - m.sentAt)}` : ""}
+                        {m.answersOpened && m.answersOpened > 1 ? ` · ${m.answersAgreeing} / ${m.answersOpened} miners agree` : ""}
                         {m.contextUsed > 0 ? ` · ${m.contextUsed} earlier exchange${m.contextUsed > 1 ? "s" : ""} as context` : ""}
                         {" · "}
                         <a href={`${explorer}/tx/${m.id}`} target="_blank" rel="noopener noreferrer" className="hover:underline">
@@ -578,6 +657,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
                         </ol>
                       )}
                       {m.id === active.messages[active.messages.length - 1].id &&
+                        !m.decision &&
                         looksTruncated(m) &&
                         (() => {
                           const ready = !sending && gateOpen && (miners ?? 0) > 0;
@@ -589,6 +669,23 @@ export function Chat({ onClose }: { onClose: () => void }) {
                               title="The answer looks cut at its token cap. This sends a follow-up with the conversation as context."
                             >
                               Continue ↓ · {krx(cost)} KRX
+                            </button>
+                          );
+                        })()}
+                      {m.id === active.messages[active.messages.length - 1].id &&
+                        !m.decision &&
+                        !m.sources?.length &&
+                        admitsNoKnowledge(m.answer ?? "") &&
+                        (() => {
+                          const ready = !sending && gateOpen && (miners ?? 0) > 0;
+                          return (
+                            <button
+                              onClick={() => send({ question: m.question, retryWeb: true })}
+                              disabled={!ready}
+                              className={`btn-ghost mt-1 self-start px-3 py-1.5 text-xs ${ready ? "text-keryx-bright" : "text-keryx-dim"}`}
+                              title="The answer says the model lacks current information. This asks the same question again with web results attached."
+                            >
+                              Search the web and ask again · {krx(cost)} KRX
                             </button>
                           );
                         })()}
@@ -625,11 +722,51 @@ export function Chat({ onClose }: { onClose: () => void }) {
               )}
               {miners === 0 && (
                 <div className="text-xs text-keryx-error">
-                  No miner is serving {shortLabel(LINEUP[tier])} right now. Pick another model or try again in a moment.
+                  No miner is serving {model.model} right now. Pick another model or try again in a moment.
                 </div>
               )}
               {!hasFunds && <div className="text-xs text-keryx-error">Balance too low: a message costs {krx(cost)} KRX.</div>}
               {error && <div className="break-words text-xs text-keryx-error">{error}</div>}
+              {decision && (
+                <div className="flex flex-col gap-2 text-xs text-keryx-dim">
+                  <div className="flex flex-wrap items-center gap-2">
+                    Answer
+                    {(
+                      [
+                        ["yesno", "yes / no"],
+                        ["choice", "one of several options"],
+                        ["score", "a score on a scale"],
+                      ] as [DecisionKind, string][]
+                    ).map(([k, label]) => (
+                      <button
+                        key={k}
+                        onClick={() => setDecisionKind(k)}
+                        className={`rounded-sm border border-keryx-border px-2 py-1 ${decisionKind === k ? "font-bold text-keryx-bright" : "text-keryx-dim"}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    value={decisionState}
+                    onChange={(e) => setDecisionState(e.target.value)}
+                    rows={2}
+                    placeholder="Context the decision is based on (optional): data, situation, constraints…"
+                    className="resize-y rounded-sm border border-keryx-border bg-keryx-bg px-3 py-2 text-keryx-text placeholder:text-keryx-dim focus:outline-none"
+                  />
+                  {decisionKind !== "yesno" && (
+                    <textarea
+                      value={decisionOptions}
+                      onChange={(e) => setDecisionOptions(e.target.value)}
+                      rows={3}
+                      placeholder={
+                        decisionKind === "choice" ? 'One option per line, optionally "key: description" (at least 2)' : "One level per line, lowest first (at least 2)"
+                      }
+                      className="resize-y rounded-sm border border-keryx-border bg-keryx-bg px-3 py-2 text-keryx-text placeholder:text-keryx-dim focus:outline-none"
+                    />
+                  )}
+                </div>
+              )}
               <div className="flex items-end gap-2">
                 <textarea
                   value={draft}
@@ -641,7 +778,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
                     }
                   }}
                   rows={Math.min(8, Math.max(1, draft.split("\n").length))}
-                  placeholder={`Message ${shortLabel(LINEUP[tier])}…`}
+                  placeholder={decision ? `Decision question for ${model.model}…` : `Message ${model.model}…`}
                   className="flex-1 resize-none rounded-sm border border-keryx-border bg-keryx-bg px-3 py-2.5 text-keryx-text placeholder:text-keryx-dim focus:outline-none"
                 />
                 <button onClick={() => send()} disabled={!canSend} className="btn-primary px-4 py-2.5" aria-label="Send">
@@ -650,7 +787,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-keryx-dim">
                 <span>Enter to send · Shift+Enter for a new line · each message is an on-chain transaction</span>
-                <span>
+                <span className={decision ? "hidden" : ""}>
                   web search:{" "}
                   {(["auto", "on", "off"] as WebMode[]).map((mode) => (
                     <button
@@ -662,7 +799,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
                       className={`px-1 hover:underline ${webMode === mode ? "font-bold text-keryx-bright" : "text-keryx-dim"}`}
                       title={
                         mode === "auto"
-                          ? "Searches the web when the question looks like it needs it (news, prices, dates, 'search: …'). The search query (not your message) goes in clear to the keryx-labs.com relay."
+                          ? "Searches the web for every message except small talk, writing tasks, calculations and pasted text. The search query (not your message) goes in clear to the keryx-labs.com relay."
                           : mode === "on"
                             ? "Searches the web for every message."
                             : "Never searches the web."

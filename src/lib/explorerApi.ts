@@ -1,6 +1,8 @@
 // Explorer REST client for the inference chat. Same routes and shapes as the website's lib/api.ts.
 
 export interface NetworkInfo {
+  /** Mined supply minus burns; older API versions omit it. */
+  circulating_supply_krx?: number;
   network: string;
   last_daa_score: number;
   total_blocks: number;
@@ -64,6 +66,8 @@ export interface AddressBalance {
 
 export interface InferencesServed {
   served: number;
+  /** Requests answered, which audited serving can exceed `served` (first answers). */
+  answered?: number;
 }
 
 export interface Block {

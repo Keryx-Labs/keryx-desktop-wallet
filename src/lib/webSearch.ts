@@ -178,6 +178,91 @@ export function isWebQuestion(question: string): boolean {
   return isSearchRequest(question) || WORD_RE.test(question) || SUBSTRING_RE.test(question);
 }
 
+// Small talk: what is left once these are removed decides whether anything was asked.
+const SMALL_TALK_WORDS = [
+  "salut", "bonjour", "bonsoir", "coucou", "hello", "hi", "hey", "yo", "re", "hola", "buenos d[ií]as", "buenas", "hallo", "ciao", "ol[aá]",
+  "merci( beaucoup| bien| encore)?", "thanks?( a lot| you( so much| very much)?)?", "thx", "ty", "gracias", "danke( sch[öo]n)?", "grazie", "obrigad[oa]",
+  "ok(ay)?", "d['’]accord", "dac", "super", "cool", "parfait", "g[ée]nial", "top", "nickel", "great", "nice", "perfect", "awesome", "good", "bien",
+  "(et )?(toi|vous)", "(and )?you", "[çc]a va( bien| super| et toi)?", "comment [çc]a va", "comment vas[- ]tu", "comment allez[- ]vous", "tu vas bien",
+  "how are you( doing)?", "how['’]?s it going", "what['’]?s up", "good (morning|afternoon|evening|night)", "bonne (nuit|soir[ée]e|journ[ée]e)",
+  "au revoir", "bye", "goodbye", "see you", "[àa] plus", "a\\+", "[àa] bient[ôo]t", "bisous?", "mdr", "lol", "haha+", "hihi+", "oui", "non", "yes", "no",
+  "qui es[- ]tu", "tu es qui", "who are you", "what can you do", "tu sais faire quoi", "que sais[- ]tu faire",
+].join("|");
+const SMALL_TALK = new RegExp(`(?<!\\p{L})(${SMALL_TALK_WORDS})(?!\\p{L})`, "giu");
+const LEADING_SMALL_TALK = new RegExp(`^(?:[\\s\\p{P}]*(?:${SMALL_TALK_WORDS})(?!\\p{L}))+\\s*[,.!?;:…]+\\s*`, "iu");
+
+/** `text` without the greetings and thanks it opens with, when a punctuation mark closes them. */
+function dropLeadingSmallTalk(text: string): string {
+  return text.replace(LEADING_SMALL_TALK, "");
+}
+
+const SMALL_TALK_CJK = /你好|您好|谢谢|謝謝|再见|こんにちは|こんばんは|ありがとう|안녕하세요|안녕|감사합니다|고마워|привет|здравствуйте|спасибо|пока|مرحبا|شكرا/gu;
+
+// Writing, rewriting or translating: the model works from the message itself.
+const CREATIVE = new RegExp(
+  "^\\s*(please,? |peux[- ]tu |pourrais[- ]tu |tu peux |can you |could you |svp,? )?(" +
+    [
+      "(write|draft|compose|create|make up|invent|generate)( me)?( a| an| some| another)? (short |long |funny |little |new )?" +
+        "(poem|story|tale|song|lyrics|joke|haiku|limerick|letter|e-?mail|speech|toast|slogan|tweet|post|dialogue|script|essay|rap|riddle|bio)",
+      "(é|e)cri[st]|r(é|e)dige|compose|invente|imagine|g(é|e)n(è|e)re|cr(é|e)e",
+      "tell me a (joke|story|riddle)", "raconte(-moi)? (une|un) (blague|histoire|conte|devinette)",
+      "translate", "traduis", "tradu(z|ce|ci)", "(ü|u)bersetze?", "rewrite", "r(é|e)(é|e)cris", "reformule", "paraphrase", "rephrase",
+      "corrige", "correct (this|the|my)", "proofread", "am(é|e)liore (ce|mon|cette|le)", "improve (this|my)",
+      "(summari[sz]e|r(é|e)sume|tl;?dr)( this| ce| le| la| cet)?( text| texte| article)?\\s*[:\\n]",
+    ].join("|") +
+    ")",
+  "iu"
+);
+
+// Arithmetic or a request to calculate.
+const CALC_EXPR = /^[\s\d.,+\-*/×÷^%()=x?]+$/u;
+const CALC_ASK = /^\s*(calcul(e|ate)|compute|solve|r(é|e)sous|combien (font|fait)|how much is \d|what is \d[\d.,\s]*[+\-*/×÷^x]|convert(is)? \d)/iu;
+
+// Code pasted into the message.
+const CODE = /```|^\s*(def |fn |function |class |import |#include|const |let |var |public |private |SELECT |<\?php|<html)/imu;
+
+/** Whether the message is one the web would not help with: small talk, a writing or rewriting
+ *  task, a calculation, or code it brings along. */
+export function skipsWeb(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (CODE.test(t)) return true;
+  if (CALC_EXPR.test(t) && /\d/.test(t) && /[+\-*/×÷^%x=]/.test(t)) return true;
+  if (CALC_ASK.test(t)) return true;
+  if (CREATIVE.test(t) && !WORD_RE.test(t) && !SUBSTRING_RE.test(t)) return true;
+  const rest = t.replace(SMALL_TALK, " ").replace(SMALL_TALK_CJK, " ").replace(/[\p{P}\p{S}\s\d]+/gu, "");
+  return rest.length < 2;
+}
+
+/** Whether the automatic mode searches for this message: every message except those that
+ *  `skipsWeb` recognises, pasted material, and an explicit `search:` always searches. */
+export function wantsWeb(text: string): boolean {
+  if (EXPLICIT.test(text) || isSearchRequest(text)) return true;
+  if (isLongMessage(text)) return false;
+  return !skipsWeb(text);
+}
+
+// An answer that says the model lacks current data or could not look it up.
+const NO_KNOWLEDGE = new RegExp(
+  [
+    "(don['’]t|do not|cannot|can['’]t) (have )?(access|browse|search|look up|check)( to)? (the )?(internet|web|real[- ]time|live|current|up[- ]to[- ]date)",
+    "(don['’]t|do not) have (real[- ]time|live|current|up[- ]to[- ]date|recent) (data|information|access|prices|figures)",
+    "(as of|since) my (last )?(knowledge|training)( cutoff| update| data)?", "my (knowledge|training data) (cutoff|is limited|only goes|ends)",
+    "no web search was made", "i (did not|didn['’]t) search",
+    "je n['’]ai pas (acc(è|e)s|de donn(é|e)es|d['’]informations?|fait de recherche)", "je ne dispose pas (de|d['’])",
+    "je ne peux pas (acc(é|e)der|naviguer|consulter|v(é|e)rifier)", "(en temps r(é|e)el|actualis(é|e)es|(à|a) jour) (que )?je n['’]ai pas",
+    "mes (connaissances|donn(é|e)es) (s['’]arr(ê|e)tent|sont limit(é|e)es|datent|ne vont)",
+    "no tengo acceso", "no dispongo de", "mi conocimiento (llega|se limita)", "keinen (zugriff|zugang)", "keine (echtzeit|aktuellen)",
+    "non ho accesso", "n(ã|a)o tenho acesso", "нет доступа", "无法访问", "没有实时", "リアルタイムの情報", "실시간 정보",
+  ].join("|"),
+  "iu"
+);
+
+/** Whether an answer admits it lacks the current information the question needed. */
+export function admitsNoKnowledge(answer: string): boolean {
+  return NO_KNOWLEDGE.test(answer);
+}
+
 /** The question stripped of an explicit `search:` prefix. */
 export function stripWebPrefix(question: string): string {
   return question.replace(EXPLICIT, "").trim();
@@ -218,16 +303,18 @@ export function saveWebEndpoint(endpoint: string): void {
   }
 }
 
-const FILLER = /^(please|can you|could you|tell me|what is|what's|peux-tu|dis-moi|qu'est-ce que|c'est quoi|j'ai entendu dire que|on dit que|il para[îi]t que)\s+/i;
+const FILLER = /^(please|can you|could you|tell me|what is|what's|do you know|tu connais|tu sais|sais-tu|peux-tu|dis-moi|qu'est-ce que|c'est quoi|j'ai entendu dire que|on dit que|il para[îi]t que)\s+/i;
 const OPINION = /\s*,?\s*(tu en penses quoi|qu'en penses-tu|t'en penses quoi|what do you think( about it)?|your thoughts)\s*\??\s*$/i;
 
 /** A search query from a chat question: one line, filler dropped, at most 200 characters.
  *  A follow-up keeps the gist of the previous question so the search stays on topic. */
 /** Fewest words a follow-up needs to be searched without the previous question. */
 const STANDALONE_MIN_WORDS = 4;
+/** Openings of a message that continues the previous question. */
+const FOLLOW_UP = /^\s*(et|mais|aussi|pareil|and|but|also|what about|how about|same|y|pero|und|aber|e|ma)(?!\p{L})/iu;
 
 export function searchQueryOf(question: string, previousQuestion?: string): string {
-  const clean = (t: string) => stripWebPrefix(t).replace(/\s+/g, " ").replace(FILLER, "").replace(OPINION, "").trim();
+  const clean = (t: string) => dropLeadingSmallTalk(stripWebPrefix(t).replace(/\s+/g, " ")).replace(FILLER, "").replace(OPINION, "").trim();
   let q = clean(question);
   if (previousQuestion && isSearchRequest(question)) {
     const rest = clean(question.replace(new RegExp(SEARCH_REQUEST.source, "giu"), " ").replace(new RegExp(SEARCH_REQUEST_CJK.source, "gu"), " "))
@@ -235,8 +322,10 @@ export function searchQueryOf(question: string, previousQuestion?: string): stri
       .replace(/[\s\p{P}]+$/u, "");
     q = rest.split(/\s+/).filter(Boolean).length >= 3 ? rest : "";
   }
-  // A message that asks for current information in its own words keeps its own subject.
-  const standalone = q.split(/\s+/).filter(Boolean).length >= STANDALONE_MIN_WORDS && isWebQuestion(q);
+  // A full question keeps its own subject; a short one, or one opening on "and …", follows the previous.
+  const own = dropLeadingSmallTalk(stripWebPrefix(question));
+  const words = own.split(/\s+/).filter(Boolean).length;
+  const standalone = words >= STANDALONE_MIN_WORDS && !FOLLOW_UP.test(own);
   if (previousQuestion && !standalone) {
     const prev = clean(previousQuestion).replace(OPINION, "");
     const topic = prev.length > 80 ? prev.slice(0, 80) : prev;
