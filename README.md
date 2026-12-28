@@ -22,10 +22,10 @@ Prebuilt binaries are attached to each [GitHub Release](../../releases):
 
 Keryx miners run open language models alongside proof-of-work, and any wallet can put a question to them. From Home, **Ask the network · AI inference** opens a chat:
 
-1. **Pick a model** from the eight tiers of the network: Gemma-4-26B-A4B, Inkling-2-Mini, Qwen3.8-27B TURBO, Ling-3.2-air, GLM-5.3-Flash and DeepSeek-V4.1-Flash answer in text; Kev-4B and GLiDE-9B answer **decisions** (yes / no, one option among several, or a score), returned as a probability for each option.
-2. **See the price** before sending: a fixed reward per model, from 0.5 to 4 KRX, plus a 0.3 KRX fee that is burned.
+1. **Pick a model** from the tiers of the network. From **First Contact** (DAA 189,350,000, 26 December 2026) there are nine: Gemma-4-26B-A4B, Inkling-2-Mini, Qwen4-35B-A3B, Ling-3.2-air, GLM-5.3-Flash and DeepSeek-V4.1-Flash answer in text; Kev-4B, GLiDE-9B and Cerno-27B answer **decisions** (yes / no, one option among several, or a score), returned as a probability for each option.
+2. **See the price** before sending. From First Contact it is set in US dollars per token and paid in KRX at the rate published on-chain: 90 % is the reward, 10 % is burned. The wallet asks again if the final price is above the one shown. Before First Contact: a fixed reward per model, from 0.5 to 4 KRX, plus a 0.3 KRX fee that is burned.
 3. **Send.** The prompt is **encrypted end to end** to the miners serving the model, and the wallet signs the `AiRequest` locally. The chain only carries ciphertext; the reward goes to a miner that answered and passed the on-chain audit.
-4. **Read the answer in the chat.** Every miner of the cohort answers, encrypted back to you. The wallet opens the answers, shows the one most miners agree on ("3 / 4 miners agree") and keeps the conversation, encrypted, in the wallet only.
+4. **Read the answer in the chat.** From First Contact the network draws three miners to answer each request, and every answer comes back encrypted to you. The wallet opens the answers, shows the one most miners agree on ("3 / 4 miners agree") and keeps the conversation, encrypted, in the wallet only.
 
 The chat searches the web for most questions (not for small talk, writing tasks, calculations or pasted code), through the keryx-labs.com relay: the search query leaves in clear, the request itself stays encrypted. When a model says it lacks current information, **Search the web and ask again** re-sends the question with results attached. Questions about Keryx get live network facts and the whitepaper. Nothing is sent unless a miner currently serves the chosen model. No account, no API key.
 

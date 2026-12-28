@@ -31,7 +31,7 @@ Legend: ⬜ = to run, note PASS/FAIL + what you saw.
 ## 2. Core money flows (regressions: must still work exactly like V20)
 - ⬜ **Consolidate** a wallet with ≥2 UTXOs → returns txid(s); after maturity the UTXO count drops. (This is the V20-proven path.)
 - ⬜ **Send** to a second address you control → txid returned; recipient balance rises; sender drops by amount+fee.
-- ⬜ **Estimate fee** before a send shows a fee ≥ 0.3 KRX (the KERYX_MIN_FEE floor) and the confirmed fee matches.
+- ⬜ **Estimate fee** before a send shows a fee ≥ 0.3 KRX (≥ 0.003 KRX from First Contact, more with many inputs) and the confirmed fee matches.
 - ⬜ **Receive** → address starts with `keryx:`; QR scans to that exact address. Generate a **new** receive address,
   send to it, confirm the balance still updates (RPC-fallback balance covers all account addresses).
 - ⬜ **Activity/history** lists the incoming and outgoing txs.
