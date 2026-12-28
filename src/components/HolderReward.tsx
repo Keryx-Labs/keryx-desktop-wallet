@@ -5,9 +5,10 @@ import {
   ServiceStanding,
   groupKrx,
   formatKrx,
+  SUSPENDED_AT,
 } from "../lib/wallet";
 import { useWalletState } from "../lib/useWallet";
-import { h14ActivationDaa } from "../lib/aiRequest";
+import { lineupAt } from "../lib/lineup";
 
 /** The bracket only moves as coins ripen and blocks land — a slow poll is plenty. */
 const POLL_MS = 60_000;
@@ -18,18 +19,6 @@ const POLL_MS = 60_000;
  * text, and every label in this panel is 9-11px. Nothing in here may carry text in it. The
  * quietest legible step is `keryx-dim` (5.48:1); `mid`, `text` and `ink` are 9:1 and up.
  */
-
-/**
- * H6 tier-reward schedule, mirroring `TIER_REWARD_BPS_H6` in the node: 10-point steps with the
- * top tier as the 100% reference. Names are the models each tier proves possession of.
- *
- * Duplicated here rather than fetched because the node exposes no schedule RPC. If a fork changes
- * the table this list goes stale, so it is used ONLY for labelling — every figure shown is
- * computed from the node's own bucket amounts, never from these bps.
- */
-const TIER_LABELS = ["Qwen3.5-9B", "tier 1", "Gemma-4-12B", "Qwen3.6-27B", "Kimi-48B"];
-const TIER_LABELS_H14 = ["Qwen3.5-9B", "tier 1", "Gemma-4-12B", "Qwen3.8-27B", "Kimi-48B"];
-const TIER_BPS = [6_000n, 7_000n, 8_000n, 9_000n, 10_000n];
 
 /** bps out of 10_000 → a percentage string with no trailing ".0" ("7500" → "75%"). */
 function bpsPercent(bps: bigint): string {
@@ -88,8 +77,10 @@ export function HolderRewardPanel() {
   const [standing, setStanding] = useState<ServiceStanding | null>(null);
 
   const addr = w.receiveAddress;
-  const tierLabels =
-    w.nodeDaa != null && BigInt(w.nodeDaa) >= h14ActivationDaa(w.networkId) ? TIER_LABELS_H14 : TIER_LABELS;
+  // Lineup at the height of the answer: names and tier-reward rates, labelling only.
+  const lineup = lineupAt(w.networkId, data ? Number(data.virtualDaaScore) : null);
+  const tierLabels = lineup.map((m) => m.model);
+  const tierBps = lineup.map((m) => BigInt(Math.round(m.reward * 100)));
 
   const refresh = useCallback(async () => {
     const r = await wallet.holderReward();
@@ -179,7 +170,7 @@ export function HolderRewardPanel() {
   // from the buckets; the buckets are not recoverable from it, which is why the node sends these.
   const tierEffBps =
     tieredBase > 0n
-      ? tierBase.reduce((acc, amount, t) => acc + amount * (TIER_BPS[t] ?? 10_000n), 0n) / tieredBase
+      ? tierBase.reduce((acc, amount, t) => acc + amount * (tierBps[t] ?? 10_000n), 0n) / tieredBase
       : null;
   // Descending by contribution, dropping tiers this miner never ran.
   const tierMix = tierBase
@@ -363,7 +354,7 @@ export function HolderRewardPanel() {
                 {/* "pays" is load-bearing: without it the row shows two percentages of different
                     kinds — the tier's reward rate and its share of production — and the reader has
                     no way to tell which is which. */}
-                <span className="text-keryx-dim">· pays {bpsPercent(TIER_BPS[t] ?? 10_000n)}</span>
+                <span className="text-keryx-dim">· pays {bpsPercent(tierBps[t] ?? 10_000n)}</span>
               </dt>
               <dd className="num shrink-0 text-keryx-mid">
                 {Number((amount * 1000n) / tieredBase) / 10}%
@@ -385,7 +376,32 @@ export function HolderRewardPanel() {
           standing.lifetimeStrikes > 0) && (
           <dl className="mt-3 space-y-1 border-t border-keryx-border pt-2 text-[11px]">
             <p className="section-label mb-1">Service standing</p>
-            {standing.suspendedUntilDaaScore !== null && (
+            {standing.tiers?.map((t) => (
+              <div key={t.tier} className="flex items-baseline justify-between gap-2">
+                <dt
+                  className="truncate text-keryx-dim"
+                  title={`Strikes count per tier: ${SUSPENDED_AT} in a row suspend this miner on this tier only. The count resets on a served response. Strikes logged: ${t.lifetimeStrikes}.`}
+                >
+                  T{t.tier} · {tierLabels[t.tier] ?? `tier ${t.tier}`}
+                </dt>
+                <dd
+                  className={`num shrink-0 ${
+                    t.suspendedUntilDaaScore !== null || t.suspensionPending || t.consecutiveMisses > 0
+                      ? "text-keryx-warn"
+                      : "text-keryx-mid"
+                  }`}
+                >
+                  {t.suspendedUntilDaaScore !== null
+                    ? `Suspended until DAA ${groupKrx(String(t.suspendedUntilDaaScore))}`
+                    : t.suspensionPending
+                      ? "Suspension pending"
+                      : t.consecutiveMisses > 0
+                        ? `${t.consecutiveMisses} of ${SUSPENDED_AT} strikes`
+                        : "Serving"}
+                </dd>
+              </div>
+            ))}
+            {!standing.tiers && standing.suspendedUntilDaaScore !== null && (
               <div className="flex items-baseline justify-between gap-2">
                 <dt
                   className="text-keryx-warn"
@@ -398,7 +414,7 @@ export function HolderRewardPanel() {
                 </dd>
               </div>
             )}
-            {standing.consecutiveMisses > 0 && (
+            {!standing.tiers && standing.consecutiveMisses > 0 && (
               <div className="flex items-baseline justify-between gap-2">
                 <dt
                   className="text-keryx-dim"
@@ -471,7 +487,7 @@ export function HolderRewardPanel() {
           </p>
           {/* The estimate the holder actually asked for, and the one worth a caveat: it assumes
               everything mined is held and the hashrate holds. It is NOT a countdown — the top rung
-              is 90× your own production, so mining harder raises the bar as fast as it fills it. */}
+              is a multiple of your own production, so mining harder raises the bar as fast as it fills it. */}
           {etaFull !== null && (
             <p className="mt-1 text-[10px] uppercase tracking-wider text-keryx-dim">
               100% in <span className="text-keryx-mid">{etaLabel(etaFull)}</span> if held at this
