@@ -13,8 +13,7 @@ type Step = "form" | "confirm" | "sending" | "done";
 
 /**
  * Held back by "send max" so the node still has room to charge the network fee. The real fee
- * comes from wallet.estimate() and is far smaller than this; 0.3 KRX is a deliberately
- * generous cushion so a max-send is never rejected for being a few sompi short.
+ * comes from wallet.estimate(). From First Contact it follows the inputs: see wallet.maxSendable().
  */
 const MAX_SEND_FEE_RESERVE = 30_000_000n; // 0.3 KRX, in sompi
 
@@ -178,14 +177,17 @@ export function Send({ onClose }: { onClose: () => void }) {
 
   // The most that can go out in one send: the mature balance minus the fee cushion. Clamped at
   // zero so a dust balance doesn't offer a negative "max".
-  const maxSendable =
-    w.balance.mature > MAX_SEND_FEE_RESERVE
-      ? w.balance.mature - MAX_SEND_FEE_RESERVE
-      : 0n;
+  const sizedFees = wallet.sizedFees;
+  const reserve = sizedFees ? 0n : MAX_SEND_FEE_RESERVE;
+  const maxSendable = w.balance.mature > reserve ? w.balance.mature - reserve : 0n;
 
-  function fillMax() {
-    setAmount(groupKrx(formatKrx(maxSendable)));
+  async function fillMax() {
     setErr(null);
+    try {
+      setAmount(groupKrx(formatKrx(sizedFees ? await wallet.maxSendable() : maxSendable)));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
   }
 
   // Echo how the field will actually be read, so a mistyped separator is caught before the
@@ -262,8 +264,12 @@ export function Send({ onClose }: { onClose: () => void }) {
               <button
                 type="button"
                 className="num text-keryx-green underline decoration-dotted underline-offset-2 transition-colors hover:text-keryx-bright"
-                onClick={fillMax}
-                title={`Fill in ${formatKrx(maxSendable)} KRX — everything except 0.3 KRX kept back for the network fee`}
+                onClick={() => void fillMax()}
+                title={
+                  sizedFees
+                    ? "Fill in the most one transaction can send, network fee deducted"
+                    : `Fill in ${formatKrx(maxSendable)} KRX — everything except 0.3 KRX kept back for the network fee`
+                }
               >
                 Available: {groupKrx(formatKrx(w.balance.mature))} KRX
               </button>
@@ -275,7 +281,7 @@ export function Send({ onClose }: { onClose: () => void }) {
             {maxSendable > 0n && (
               <span className="text-keryx-dim">
                 {" "}
-                · click to send max (keeps 0.3 KRX for fees)
+                · click to send max ({sizedFees ? "network fee deducted" : "keeps 0.3 KRX for fees"})
               </span>
             )}
           </p>

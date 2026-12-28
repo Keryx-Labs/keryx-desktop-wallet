@@ -5,7 +5,9 @@ import * as kaspa from "../sdk/kaspa.js";
 import wasmUrl from "../sdk/kaspa_bg.wasm?url";
 import {
   assembleAiRequestTx,
+  assembleRequestPartTx,
   buildAiRequestTx,
+  requestChangeFits,
   selectUtxosForRequest,
   computeInferenceReward,
   h14ActivationDaa,
@@ -17,6 +19,8 @@ import {
   hexToBytes,
 } from "./aiRequest";
 import { escrowForModel } from "./aiCaps";
+import { isH19Active, transactionFeeSompi } from "./lineup";
+import { requestPartPayloadHex, SUBNETWORK_ID_AI_REQUEST_PART } from "./privateInference";
 import { blake2b } from "@noble/hashes/blake2.js";
 import {
   parseAiResponse,
@@ -24,6 +28,9 @@ import {
   SUBNETWORK_ID_AI_RESPONSE_HEX,
   PUBLIC_IPFS_GATEWAY,
 } from "./aiResponse";
+
+/** Strikes in a row that suspend a miner. */
+export const SUSPENDED_AT = 3;
 
 const WALLET_FILENAME = "main";
 const WALLET_TITLE = "Keryx";
@@ -1601,7 +1608,30 @@ class WalletService {
     const burns = Array.isArray(r.pending_burns) ? (r.pending_burns as Record<string, unknown>[]) : [];
     const lastStrike = r.last_strike_daa_score;
     const suspended = r.suspended_until_daa_score;
+    const now = jsonBig(r.virtual_daa_score);
+    const open = (until: unknown) => (until != null && jsonBig(until) > now ? jsonBig(until) : null);
+    let tiers: TierStanding[] | null = null;
+    if (r.per_tier) {
+      const rows = Array.isArray(r.tiers) ? (r.tiers as Record<string, unknown>[]) : [];
+      const known = new Map(rows.map((t) => [Number(t.tier), t]));
+      // A suspension from before the per-tier rule covers every tier.
+      const everywhere = rows.some((t) => open(t.suspended_until_daa_score)) ? null : open(suspended);
+      const struck = burns.filter((b) => b.tier != null).map((b) => Number(b.tier));
+      tiers = [...new Set([...known.keys(), ...struck])]
+        .sort((a, b) => a - b)
+        .map((tier) => {
+          const t = known.get(tier);
+          return {
+            tier,
+            consecutiveMisses: Number(t?.consecutive_misses ?? 0),
+            suspendedUntilDaaScore: open(t?.suspended_until_daa_score) ?? everywhere,
+            suspensionPending: burns.some((b) => Number(b.tier ?? -1) === tier && Number(b.consecutive_misses) >= SUSPENDED_AT),
+            lifetimeStrikes: Number(t?.lifetime_strikes ?? 0),
+          };
+        });
+    }
     return {
+      tiers,
       consecutiveMisses: Number(r.consecutive_misses ?? 0),
       lastStrikeDaaScore: lastStrike == null ? null : jsonBig(lastStrike),
       suspendedUntilDaaScore: suspended == null ? null : jsonBig(suspended),
@@ -1840,7 +1870,7 @@ class WalletService {
     // calculateTransactionFee 73. No keys needed for a fee estimate.
     const all = await this.fetchEntries();
     if (all.length === 0) throw new Error("No spendable UTXOs found.");
-    const entries = all.slice(0, WalletService.MAX_TX_INPUTS);
+    const entries = this.pickInputs(all, amountSompi, priorityFeeSompi);
     const changeAddress = this.receiveAddress ?? this.accountAddresses[0];
     if (!changeAddress) throw new Error("No change address available.");
     const total: bigint = entries.reduce(
@@ -1867,11 +1897,7 @@ class WalletService {
     if (change > 0n) outs.push({ address: changeAddress, amount: change });
     const tx = kaspa.createTransaction(entries as any, outs as any, 0n);
     const massFee = (kaspa.calculateTransactionFee(this._networkId, tx) ?? 0n) as bigint;
-    const minFee =
-      BigInt(massFee) > WalletService.KERYX_MIN_FEE
-        ? BigInt(massFee)
-        : WalletService.KERYX_MIN_FEE;
-    const feeSompi = minFee + priorityFeeSompi;
+    const { fee: feeSompi } = this.settle(entries.length, total, sent, BigInt(massFee), priorityFeeSompi);
     const totalSompi = amountSompi + feeSompi;
     return { feeSompi, totalSompi };
   }
@@ -2016,9 +2042,52 @@ class WalletService {
   private static readonly UTXO_FETCH_TIMEOUT_MS = 90000;
   /** Submit timeout. The old 20s default was too tight under the load of a large consolidation. */
   private static readonly SUBMIT_TIMEOUT_MS = 60000;
-  /** Keryx's minimum relay fee (sompi). The node rejects txs paying less than this regardless of
-   *  size (≈0.3 KRX, anti-spam) — far above Kaspa's mass-based minimum. */
-  private static readonly KERYX_MIN_FEE = 30000000n;
+  /** Minimum fee (sompi) the node accepts at its tip for a transaction of this shape. */
+  private minFee(inputs: number, outputs: number): bigint {
+    return BigInt(transactionFeeSompi(this._networkId, this.nodeDaa == null ? null : Number(this.nodeDaa), inputs, outputs));
+  }
+
+  /** First Contact rules at the node's tip: the fee follows the size of the transaction. */
+  get sizedFees(): boolean {
+    return isH19Active(this._networkId, this.nodeDaa == null ? null : Number(this.nodeDaa));
+  }
+
+  /** The most one send can carry once the fee follows the inputs: the largest UTXOs, less that fee. */
+  async maxSendable(): Promise<bigint> {
+    const used = (await this.fetchEntries()).slice(0, WalletService.MAX_TX_INPUTS);
+    const max = used.reduce((sum, e) => sum + BigInt(e.amount), 0n) - this.minFee(used.length, 1);
+    return max > 0n ? max : 0n;
+  }
+
+  /**
+   * Inputs of a send of `sent` sompi: the largest UTXOs. While the fee is flat, as many as one
+   * transaction holds; from First Contact it grows with the inputs, so only as many as needed.
+   */
+  private pickInputs(entries: any[], sent: bigint, extraFee: bigint): any[] {
+    const cap = entries.slice(0, WalletService.MAX_TX_INPUTS);
+    if (!this.sizedFees) return cap;
+    let total = 0n;
+    for (let n = 1; n <= cap.length; n++) {
+      total += BigInt(cap[n - 1].amount);
+      if (total - sent - extraFee - this.minFee(n, 2) >= WalletService.COMFORTABLE_CHANGE) return cap.slice(0, n);
+    }
+    return cap;
+  }
+
+  /** Fee and change of a send; from First Contact a change too small for the node joins the fee. */
+  private settle(inputs: number, total: bigint, sent: bigint, massFee: bigint, extraFee: bigint): { fee: bigint; change: bigint } {
+    const floor = this.minFee(inputs, 2);
+    const fee = (massFee > floor ? massFee : floor) + extraFee;
+    const change = total - sent - fee;
+    if (!this.sizedFees || change >= WalletService.DUST_CHANGE) return { fee, change };
+    const alone = this.minFee(inputs, 1) + extraFee;
+    return total - sent >= alone ? { fee: total - sent, change: 0n } : { fee, change };
+  }
+
+  /** Change (sompi) a send aims for before it stops adding inputs. */
+  private static readonly COMFORTABLE_CHANGE = 100_000_000n;
+  /** Change (sompi) whose storage mass alone is past the standard limit. */
+  private static readonly DUST_CHANGE = 12_000_000n;
 
   /**
    * Derive an address(string) -> kaspa.PrivateKey map covering receive[0..K]
@@ -2501,11 +2570,14 @@ class WalletService {
    * Submit a sealed AI request (subnetwork 0x03). Selects the inputs first, then asks `seal` for
    * the payload: the first input's outpoint seeds the cohort and the root key, and the payload
    * room depends on the input count. Signs and broadcasts exactly those inputs, in that order.
+   * The inputs are chosen for `most`, else for `shown`; `seal` returns what the request pays.
    */
   async submitSealedInference(req: {
-    rewardSompi: bigint;
-    feeSompi: bigint;
-    seal: (inputs: { transactionId: string; index: number }[]) => Promise<string>;
+    most: RequestPrice;
+    shown: RequestPrice;
+    /** First Contact rules, as the caller priced the request. */
+    h19: boolean;
+    seal: (inputs: { transactionId: string; index: number }[]) => Promise<RequestPrice & { payloadHex: string }>;
   }): Promise<{ txId: string }> {
     if (!this.wallet || !this._accountId) throw new Error("Wallet is locked.");
     const password = this.requireSigningSecret();
@@ -2547,22 +2619,33 @@ class WalletService {
         blockDaaScore: BigInt(e.blockDaaScore ?? 0),
         isCoinbase: !!e.isCoinbase,
       }));
-      const { selected, changeSompi } = selectUtxosForRequest(
-        utxos,
-        req.feeSompi,
-        req.rewardSompi,
-        this.nodeDaa ?? 0n,
-      );
+      const tooPoor = (price: RequestPrice) =>
+        new Error(
+          `Not enough spendable KRX: this message costs ${formatKrx(price.rewardSompi + price.feeSompi)} KRX plus a little change ` +
+            `(${formatKrx(utxos.reduce((sum, u) => sum + u.amountSompi, 0n))} KRX spendable right now). Nothing has been sent.`,
+        );
+      const select = (price: RequestPrice) => {
+        try {
+          return selectUtxosForRequest(utxos, price.feeSompi, price.rewardSompi, this.nodeDaa ?? 0n, 0n, req.h19);
+        } catch {
+          return null;
+        }
+      };
+      const picked = select(req.most) ?? select(req.shown);
+      if (!picked) throw tooPoor(req.shown);
+      const { selected, totalIn } = picked;
 
-      const payloadHex = await req.seal(
+      const { payloadHex, rewardSompi, feeSompi } = await req.seal(
         selected.map((u) => ({ transactionId: u.transactionId, index: u.index })),
       );
+      const changeSompi = totalIn - rewardSompi - feeSompi;
+      if (!requestChangeFits(changeSompi, rewardSompi, req.h19)) throw tooPoor({ rewardSompi, feeSompi });
       const tx = this.stageSync("build", () =>
         assembleAiRequestTx(kaspa as never, {
           selected,
           changeSompi,
           changeAddress,
-          inferenceReward: req.rewardSompi,
+          inferenceReward: rewardSompi,
           payloadHex,
         }),
       );
@@ -2579,7 +2662,7 @@ class WalletService {
         id: txId,
         type: "outgoing",
         direction: "out",
-        amountSompi: req.feeSompi + req.rewardSompi,
+        amountSompi: feeSompi + rewardSompi,
         timestamp: Date.now(),
         fromAddress: this.receiveAddress ?? undefined,
       });
@@ -2587,6 +2670,17 @@ class WalletService {
     } finally {
       this.txInFlight = false;
     }
+  }
+
+  /** Broadcast part `index` of the sealed prompt of request `requestTxId`. */
+  async submitRequestPart(requestTxId: string, index: number, data: Uint8Array): Promise<void> {
+    if (!this.wallet) throw new Error("Wallet is locked.");
+    const tx = assembleRequestPartTx(
+      kaspa as never,
+      requestPartPayloadHex(requestTxId, index, data),
+      SUBNETWORK_ID_AI_REQUEST_PART,
+    );
+    await this.stage("submit part", () => this.wallet!.rpc.submitTransaction({ transaction: tx as never }));
   }
 
   /**
@@ -2715,9 +2809,12 @@ class WalletService {
     keys: kaspa.PrivateKey[],
     extraFee: bigint
   ): Promise<string> {
-    const used = entries.slice(0, WalletService.MAX_TX_INPUTS);
-    const total = used.reduce((s, e) => s + BigInt(e.amount), 0n);
     const sent = targetOutputs.reduce((s, o) => s + o.amount, 0n);
+    const used =
+      targetOutputs.length === 0
+        ? entries.slice(0, WalletService.MAX_TX_INPUTS)
+        : this.pickInputs(entries, sent, extraFee);
+    const total = used.reduce((s, e) => s + BigInt(e.amount), 0n);
     if (sent > total) {
       // entries are largest-first (fetchEntries), so the MAX_TX_INPUTS we kept are the largest
       // possible single-tx funding set. If they still fall short while MORE UTXOs exist, the funds
@@ -2746,13 +2843,13 @@ class WalletService {
       "fee",
       () => (kaspa.calculateTransactionFee(this._networkId, tx) ?? 0n) as bigint
     );
-    // Keryx enforces a minimum relay fee well above Kaspa's mass-based minimum (the node rejected a
-    // 25102-sompi fee, "required amount of 30000000"). Floor the fee at KERYX_MIN_FEE.
+    // Keryx enforces a minimum relay fee well above Kaspa's mass-based minimum.
     const massFee = BigInt(minFee);
-    const fee =
-      (massFee > WalletService.KERYX_MIN_FEE ? massFee : WalletService.KERYX_MIN_FEE) +
-      extraFee;
-    const change = total - sent - fee;
+    const compoundFee = this.minFee(used.length, 1);
+    const change =
+      targetOutputs.length > 0
+        ? this.settle(used.length, total, sent, massFee, extraFee).change
+        : total - (massFee > compoundFee ? massFee : compoundFee) - extraFee;
     if (change < 0n) {
       // A consolidate has no user "amount" (targetOutputs is empty) — the only spend is the network
       // fee, so a deficit means the balance is below the fee, not that an amount is too large.
@@ -2821,7 +2918,7 @@ class WalletService {
    * and its 200-batch cap meant a 40k wallet could never finish.
    *
    * The number of TRANSACTIONS is unchanged (mass per tx is the hard limit), so the fee is unchanged:
-   * every tx pays KERYX_MIN_FEE. Use estimateConsolidateCost() to show that before starting.
+   * every tx pays the network minimum. Use estimateConsolidateCost() to show that before starting.
    */
   async consolidateManual(
     password: string,
@@ -2931,9 +3028,13 @@ class WalletService {
         // payouts) and previously-immature ones mature, so the up-front estimate is not a ceiling
         // by itself — trim the round to the remaining budget and stop when it is exhausted.
         if (maxFeeSompi != null) {
-          const budgetTxs = Number(
-            (maxFeeSompi - run.feePaidSompi) / WalletService.KERYX_MIN_FEE
-          );
+          let budget = maxFeeSompi - run.feePaidSompi;
+          let budgetTxs = 0;
+          for (const chunk of chunks) {
+            budget -= this.minFee(chunk.length, 1);
+            if (budget < 0n) break;
+            budgetTxs++;
+          }
           if (chunks.length > budgetTxs) {
             chunks.length = Math.max(0, budgetTxs);
             if (chunks.length === 0) {
@@ -3076,7 +3177,7 @@ class WalletService {
           txids.push(txid);
           chunk.forEach((e) => spent.add(outpointKey(e)));
           run.txsSubmitted++;
-          run.feePaidSompi += WalletService.KERYX_MIN_FEE;
+          run.feePaidSompi += this.minFee(chunk.length, 1);
           // A consolidate is a self-send: funds stay yours, so record it as a neutral entry showing
           // the amount swept by this transaction.
           this.recordLocalActivity({
@@ -3185,8 +3286,8 @@ class WalletService {
 
   /**
    * What a full consolidation of the CURRENT set would cost, before committing to it. Every
-   * transaction pays KERYX_MIN_FEE, and a large miner wallet needs thousands of them — at 250k UTXOs
-   * that is ~940 KRX, which the user must see up front rather than discover afterwards.
+   * transaction pays the network minimum, and a large miner wallet needs thousands of them, so the
+   * user must see the total up front rather than discover it afterwards.
    */
   async estimateConsolidateCost(): Promise<{
     utxoCount: number;
@@ -3198,6 +3299,7 @@ class WalletService {
   }> {
     const { count } = await this.utxoStats();
     let txCount = 0;
+    let feeSompi = 0n;
     let remaining = count;
     for (let r = 0; remaining > 1 && r < WalletService.MAX_CONSOLIDATE_ROUNDS; r++) {
       const txs = Math.floor(remaining / WalletService.MAX_TX_INPUTS);
@@ -3205,6 +3307,7 @@ class WalletService {
       const thisRound = txs + (tail >= 2 ? 1 : 0);
       if (thisRound === 0) break;
       txCount += thisRound;
+      feeSompi += BigInt(txs) * this.minFee(WalletService.MAX_TX_INPUTS, 1) + (tail >= 2 ? this.minFee(tail, 1) : 0n);
       remaining = thisRound + (tail === 1 ? 1 : 0);
     }
     return {
@@ -3213,7 +3316,7 @@ class WalletService {
       rounds: WalletService.estimateRounds(count),
       runs: Math.max(1, Math.ceil(txCount / WalletService.MAX_CONSOLIDATE_TXS)),
       txsPerRun: WalletService.MAX_CONSOLIDATE_TXS,
-      feeSompi: BigInt(txCount) * WalletService.KERYX_MIN_FEE,
+      feeSompi,
     };
   }
 
@@ -3751,8 +3854,25 @@ export interface HolderReward {
   tierBase: bigint[];
 }
 
+/** What a request pays: the vaulted reward and the burned fee. */
+export interface RequestPrice {
+  rewardSompi: bigint;
+  feeSompi: bigint;
+}
+
+/** Standing of an address on one tier, from First Contact. */
+export interface TierStanding {
+  tier: number;
+  consecutiveMisses: number;
+  suspendedUntilDaaScore: bigint | null;
+  suspensionPending: boolean;
+  lifetimeStrikes: number;
+}
+
 /** Service-ledger standing of one payout address. */
 export interface ServiceStanding {
+  /** Per-tier standings; null while strikes are kept per identity. */
+  tiers: TierStanding[] | null;
   consecutiveMisses: number;
   lastStrikeDaaScore: bigint | null;
   suspendedUntilDaaScore: bigint | null;
