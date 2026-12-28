@@ -30,13 +30,14 @@ const STOPWORDS = new Set(
 const CORE_FACTS =
   "- The coin is called Keryx; its ticker is spelled K-R-X. On the public testnet the coin has no value.\n" +
   "- Keryx is a proof-of-work BlockDAG forked from Kaspa (GHOSTDAG), about 10 blocks per second, with no premine and no token sale; 5% of each block subsidy goes to the protocol R&D treasury.\n" +
-  "- Mining and AI inference are one job: every mining GPU keeps a language model resident in VRAM and proves it on every block (Proof-of-Model); ASICs cannot mine it.\n" +
-  "- Users send an AI request as an on-chain transaction paid in Keryx coins; the inference reward is drawn among the miners of the model's tier who answered and passed the audit; all fees are burned.\n" +
+  "- Mining and AI inference are two jobs of the same GPU: mining (Proof-of-Model) is a walk over the weights of a language model kept resident in VRAM, which proves the GPU holds the model, not that it ran it; answering requests is separate work, paid by the requester, and a miner that ignores the requests assigned to it is struck, then suspended. ASICs cannot mine it.\n" +
+  "- Users send an AI request as an on-chain transaction paid in Keryx coins; the inference reward is drawn among the assigned miners who answered and passed the audit; all fees are burned.\n" +
   "- Verifiable inference: every answer commits to its computation and is audited on-chain at random points against the model's weights; a miner that skips or fails an audit is struck, on the same ladder as a missed request.\n" +
   "- Encrypted inference: the prompt is encrypted end to end to the miners of the tier, and the answer is encrypted back to the requester; the chain only carries ciphertext.\n" +
-  "- Model tiers by GPU memory until H18 (DAA 171,205,000, 5 December 2026): tier 0 Qwen3.5-9B (8 GB), tier 1 GLM-4-9B (12 GB), tier 2 Gemma-4-12B (16 GB), tier 3 Qwen3.8-27B (24 GB), tier 4 Kimi-Linear-48B (32 GB).\n" +
-  "- Model tiers from H18: tier 0 Kev-4B (8 GB, decisions), tier 1 GLiDE-9B (12 GB, decisions), tier 2 Gemma-4-26B-A4B (16 GB), tier 3 Inkling-2-Mini (24 GB), tier 4 Qwen3.8-27B TURBO (32 GB), tier 5 Ling-3.2-air (80 GB), tier 6 GLM-5.3-Flash (96 GB), tier 7 DeepSeek-V4.1-Flash (141 GB). Tiers below 100 % tier reward fund a tier reserve that pays tiers 5 to 7 above 100 %.\n" +
-  "- Roadmap: phases 1-4 delivered (genesis, economy, multi-model oracle, Proof-of-Model); phase 5 in progress (encrypted and verifiable inference delivered, sharded large models in progress); phase 6 next (Ethereum and Solana bridges, on-chain agent demo, model query API).\n" +
+  "- Model tiers from H18 (DAA 171,205,000, 5 December 2026) until First Contact: tier 0 Kev-4B (8 GB, decisions), tier 1 GLiDE-9B (12 GB, decisions), tier 2 Gemma-4-26B-A4B (16 GB), tier 3 Inkling-2-Mini (24 GB), tier 4 Qwen3.8-27B TURBO (32 GB), tier 5 Ling-3.2-air (80 GB), tier 6 GLM-5.3-Flash (96 GB), tier 7 DeepSeek-V4.1-Flash (141 GB). Tiers below 100 % tier reward fund a tier reserve that pays tiers 5 to 7 above 100 %.\n" +
+  "- Model tiers from First Contact (DAA 189,350,000, 26 December 2026): tier 0 Kev-4B (8 GB, decisions), tier 1 GLiDE-9B (12 GB, decisions), tier 2 Gemma-4-26B-A4B (16 GB), tier 3 Cerno-27B (24 GB, decisions), tier 4 Inkling-2-Mini (32 GB), tier 5 Qwen4-35B-A3B (48 GB), tier 6 Ling-3.2-air (80 GB), tier 7 GLM-5.3-Flash (96 GB), tier 8 DeepSeek-V4.1-Flash (141 GB). Every tier has a 64k-token context and answers of up to 4,096 tokens. Tiers below 100 % tier reward fund a tier reserve that pays tiers 5 to 8 above 100 %.\n" +
+  "- From First Contact, request prices are set in US dollars per token and paid in Keryx coins at a rate published on-chain every hour: 90 % goes to the miner, 10 % is burned. Three miners are drawn to answer each request.\n" +
+  "- Roadmap: phases 1-5 delivered (genesis, economy, multi-model oracle, Proof-of-Model, encrypted and verifiable inference up to First Contact at DAA 189,350,000). Phase 6 in progress: the Keryx Gateway for agents is delivered, the Base and Solana bridges come last. Phase 7 is research: post-quantum security (ML-DSA signatures, hybrid ML-KEM private inference), model split and VRAM pooling.\n" +
   "- Software: keryxd node, keryx-miner (NVIDIA 8 GB+, Linux, Windows, HiveOS), web wallet, desktop wallet, browser extension, mobile wallet, explorer at keryx-labs.com.\n";
 
 export interface WhitepaperSection {
@@ -215,7 +216,7 @@ function liveLines(f: LiveFacts): string[] {
     lines.push(
       `Supply: ${Math.round(i.circulating_supply_krx ?? i.total_supply_krx).toLocaleString("en-US")} coins in circulation after burns ` +
         `(${Math.round(i.total_supply_krx).toLocaleString("en-US")} mined), ` +
-        `${Math.round(i.burned_krx).toLocaleString("en-US")} coins burned so far, max supply ${Math.round(i.max_supply_krx).toLocaleString("en-US")} coins ` +
+        `${Math.round(i.burned_krx).toLocaleString("en-US")} coins burned so far, max supply about ${Math.round(i.max_supply_krx).toLocaleString("en-US")} coins projected net of burns, 9,905,000,000 gross ` +
         `(${i.mined_pct.toFixed(2)} % emitted). ${Math.round(i.total_escrow_krx).toLocaleString("en-US")} coins locked in miner escrow. ` +
         `${i.total_real_inferences.toLocaleString("en-US")} inferences served on-chain.`
     );
