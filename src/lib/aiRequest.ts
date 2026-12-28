@@ -286,6 +286,8 @@ export interface SelectedUtxos {
  * `markerSompi > 0` (private mode) carves a self-send output[2] out of the
  * change: the change (output[0]) becomes `totalIn - needed - marker`, and the
  * mass budget must cover output[0] + vault + the marker together.
+ *
+ * `freeVault`: from First Contact the node does not charge the reward vault.
  */
 export function selectUtxosForRequest(
   utxos: RequestUtxo[],
@@ -293,6 +295,7 @@ export function selectUtxosForRequest(
   inferenceReward: bigint,
   currentDaaScore: bigint,
   markerSompi: bigint = 0n,
+  freeVault = false,
 ): SelectedUtxos {
   const candidates = utxos
     .filter(
@@ -311,7 +314,7 @@ export function selectUtxosForRequest(
   // carved out of the change (output[0] = totalIn - leavesWallet - marker).
   const leavesWallet = priorityFee + inferenceReward;
   const vaultMass =
-    inferenceReward > 0n ? STORAGE_MASS_PARAMETER / inferenceReward : 0n;
+    inferenceReward > 0n && !freeVault ? STORAGE_MASS_PARAMETER / inferenceReward : 0n;
   const markerMass =
     markerSompi > 0n ? STORAGE_MASS_PARAMETER / markerSompi : 0n;
 
@@ -351,6 +354,13 @@ export function selectUtxosForRequest(
   }
 
   return { selected, totalIn, changeSompi, markerSompi, dropChange: false };
+}
+
+/** Whether a request leaving `changeSompi` next to its vault stays under the storage-mass budget. */
+export function requestChangeFits(changeSompi: bigint, inferenceReward: bigint, freeVault: boolean): boolean {
+  if (changeSompi <= 0n) return false;
+  const vaultMass = freeVault ? 0n : STORAGE_MASS_PARAMETER / inferenceReward;
+  return STORAGE_MASS_PARAMETER / changeSompi + vaultMass <= MASS_BUDGET;
 }
 
 export interface BuildAiRequestTxArgs extends AiRequestFields {
@@ -469,4 +479,17 @@ export function assembleAiRequestTx(
   };
 
   return new kaspa.Transaction(itx);
+}
+
+/** An AiRequestPart: no input, no output, no fee; the payload is the part. */
+export function assembleRequestPartTx(kaspa: KaspaTxSdk, payloadHex: string, subnetworkId: string): Transaction {
+  return new kaspa.Transaction({
+    version: 0,
+    inputs: [],
+    outputs: [],
+    lockTime: 0n,
+    subnetworkId,
+    gas: 0n,
+    payload: payloadHex,
+  });
 }

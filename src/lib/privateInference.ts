@@ -18,6 +18,10 @@ import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 
 const PRIVATE_MAGIC = new Uint8Array([0x00, 0x4b, 0x58, 0x50]); // 00 'K' 'X' 'P'
 const PRIVATE_VERSION = 1;
+/** Request envelope that bounds the tokens of its prompt (H19). */
+const PRIVATE_VERSION_SIZED = 2;
+/** Sized request envelope whose ciphertext is sent in parts (H19). */
+const PRIVATE_VERSION_SPLIT = 3;
 const NONCE_LEN = 12;
 const TAG_LEN = 16;
 const ROOT_KEY_LEN = 32;
@@ -27,6 +31,14 @@ const RESPONSE_ENVELOPE_HEADER_LEN = PRIVATE_MAGIC.length + 1 + NONCE_LEN;
 
 export const AI_REQUEST_HEADER_LEN = 52;
 export const MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN = 65_536;
+/** Largest AiRequest payload from H19; a sized envelope spends 4 of it on the token bound. */
+export const MAX_AI_REQUEST_PAYLOAD_LEN_H19 = 131_072;
+/** Sealed prompt bytes of every part of a request sent in parts but the last. */
+export const PROMPT_PART_LEN = 32 * 1024;
+/** Parts the format allows. */
+export const MAX_PROMPT_PARTS = 64;
+/** AiRequestPart subnetwork id. */
+export const SUBNETWORK_ID_AI_REQUEST_PART = "0700000000000000000000000000000000000000";
 export const MAX_PRIVATE_RECIPIENTS = 128;
 /** Providers beyond the current cohort a request is also sealed to (~30 min at 10 BPS). */
 export const SEAL_WINDOW_DAA = 18_000;
@@ -114,11 +126,15 @@ export function requestHeaderBytes(
   return out;
 }
 
-/** Largest plaintext prompt a request sealed to `nRecipients` keys can carry in `payloadLen` bytes. */
-export function maxPrivatePromptLen(nRecipients: number, payloadLen = MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN): number {
+/**
+ * Largest plaintext prompt a request sealed to `nRecipients` keys can carry in `payloadLen` bytes;
+ * `h19` for a sized envelope under the H19 payload cap.
+ */
+export function maxPrivatePromptLen(nRecipients: number, payloadLen = MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN, h19 = false): number {
+  const cap = h19 ? MAX_AI_REQUEST_PAYLOAD_LEN_H19 - 4 : MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN;
   return Math.max(
     0,
-    Math.min(payloadLen, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN) -
+    Math.min(payloadLen, cap) -
       AI_REQUEST_HEADER_LEN -
       (REQUEST_ENVELOPE_HEADER_LEN + nRecipients * RECIPIENT_ENTRY_LEN + TAG_LEN)
   );
@@ -127,6 +143,7 @@ export function maxPrivatePromptLen(nRecipients: number, payloadLen = MAX_AI_REQ
 // Node relay limits for an AiRequest (mining/src/mempool/check_transaction_standard.rs): transient
 // mass is 4 per serialized byte; compute mass is 1 per byte, 10 per output script byte, 1,000 per sig op.
 const STANDARD_AI_REQUEST_TRANSIENT_MASS = (MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN + 4_096) * 4;
+const STANDARD_AI_REQUEST_TRANSIENT_MASS_H19 = (MAX_AI_REQUEST_PAYLOAD_LEN_H19 + 4_096) * 4;
 const STANDARD_COMPUTE_MASS = 100_000;
 // Serialized-size upper bounds of a request without its payload (Schnorr P2PK inputs).
 const TX_BASE_BYTES = 120;
@@ -135,9 +152,15 @@ const TX_OUTPUT_BYTES = 60;
 const TX_OUTPUT_SCRIPT_MASS = 40 * 10;
 const TX_OUTPUTS = 3;
 
-/** Largest payload a request spending `inputCount` inputs keeps under the node's standard masses. */
-export function maxRequestPayloadLen(inputCount: number): number {
+/**
+ * Largest payload a request spending `inputCount` inputs keeps under the node's standard masses.
+ * From H19 the compute cap is lifted and the transient one follows the larger payload.
+ */
+export function maxRequestPayloadLen(inputCount: number, h19 = false): number {
   const rest = TX_BASE_BYTES + inputCount * TX_INPUT_BYTES + TX_OUTPUTS * TX_OUTPUT_BYTES;
+  if (h19) {
+    return Math.max(0, Math.min(MAX_AI_REQUEST_PAYLOAD_LEN_H19, Math.floor(STANDARD_AI_REQUEST_TRANSIENT_MASS_H19 / 4) - rest));
+  }
   const byTransient = Math.floor(STANDARD_AI_REQUEST_TRANSIENT_MASS / 4) - rest;
   const byCompute = STANDARD_COMPUTE_MASS - rest - inputCount * 1_000 - TX_OUTPUTS * TX_OUTPUT_SCRIPT_MASS;
   return Math.max(0, Math.min(MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN, byTransient, byCompute));
@@ -146,9 +169,38 @@ export function maxRequestPayloadLen(inputCount: number): number {
 /** Leading bytes of a prompt compressed with raw DEFLATE; the miner inflates it after opening. */
 const COMPRESSED_PROMPT_MAGIC = new Uint8Array([0x00, 0x4b, 0x5a, 0x01]); // 00 'K' 'Z' 01
 
+/** Largest inflated answer a reader keeps, as the miner caps a prompt. */
+const MAX_INFLATED_LEN = 2 << 20;
+
+/** `bytes` inflated when they carry the compression magic, cut at the cap; else unchanged. */
+export async function inflateAnswer(bytes: Uint8Array): Promise<Uint8Array> {
+  if (bytes.length < COMPRESSED_PROMPT_MAGIC.length || compareBytes(bytes.subarray(0, 4), COMPRESSED_PROMPT_MAGIC) !== 0) return bytes;
+  const reader = new Blob([bytes.slice(4)]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < MAX_INFLATED_LEN) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+    }
+  } catch {
+    if (total === 0) return bytes;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return concat(...chunks).subarray(0, MAX_INFLATED_LEN);
+}
+
 /** `text` as raw DEFLATE behind the compression magic. */
 export async function compressPrompt(text: string): Promise<Uint8Array> {
-  const stream = new Blob([utf8(text)]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+  return compressBytes(utf8(text));
+}
+
+/** `bytes` deflated behind the compressed prompt magic, as miners inflate it. */
+export async function compressBytes(bytes: Uint8Array): Promise<Uint8Array> {
+  const stream = new Blob([new Uint8Array(bytes)]).stream().pipeThrough(new CompressionStream("deflate-raw"));
   return concat(COMPRESSED_PROMPT_MAGIC, new Uint8Array(await new Response(stream).arrayBuffer()));
 }
 
@@ -249,16 +301,50 @@ export interface SealRequestArgs {
   /** See `deriveRequestSecret`. */
   secret: Uint8Array;
   schedule: KeySchedule;
+  /** H19: most prompt tokens a responder reads, sealed as a sized envelope. */
+  promptTokens?: number;
 }
 
 /** Builds the payload of a private AiRequest: public header ‖ sealed envelope. Returns hex. */
 export function sealRequest(args: SealRequestArgs): string {
+  return bytesToHex(sealEnvelope(args, false).payload);
+}
+
+/**
+ * H19: seals a prompt too long for the request itself. The request carries the token bound, the
+ * sealed length and the hash of every part; each part goes in its own AiRequestPart once the
+ * request has its transaction id (see `requestPartPayloadHex`).
+ */
+export function sealRequestInParts(args: SealRequestArgs & { promptTokens: number }): { payloadHex: string; parts: Uint8Array[] } {
+  const { payload, sealed } = sealEnvelope(args, true);
+  const parts: Uint8Array[] = [];
+  for (let at = 0; at < sealed.length; at += PROMPT_PART_LEN) parts.push(sealed.slice(at, at + PROMPT_PART_LEN));
+  return { payloadHex: bytesToHex(payload), parts };
+}
+
+/** Payload of the AiRequestPart carrying part `index` of request `requestTxidHex`. */
+export function requestPartPayloadHex(requestTxidHex: string, index: number, data: Uint8Array): string {
+  const txid = hexToBytes(requestTxidHex);
+  if (txid.length !== 32) throw new Error("request id must be 32 bytes");
+  if (!Number.isInteger(index) || index < 0 || index >= MAX_PROMPT_PARTS) throw new Error("part index out of range");
+  if (data.length === 0 || data.length > PROMPT_PART_LEN) throw new Error("part size out of range");
+  return bytesToHex(concat(txid, new Uint8Array([index]), data));
+}
+
+/** Request payload and, in parts, the whole sealed prompt that travels beside it. */
+function sealEnvelope(args: SealRequestArgs, inParts: boolean): { payload: Uint8Array; sealed: Uint8Array } {
   const keys = sortedUniqueKeys(args.recipientsHex);
   if (keys.length === 0) throw new Error("no recipients: no miner of this tier is eligible right now");
   if (keys.length > MAX_PRIVATE_RECIPIENTS) throw new Error(`too many recipients: ${keys.length}`);
   if (args.secret.length !== ROOT_KEY_LEN) throw new Error("request secret must be 32 bytes");
   const prompt = typeof args.prompt === "string" ? utf8(args.prompt) : args.prompt;
-  const maxPrompt = maxPrivatePromptLen(keys.length);
+  const sized = inParts || args.promptTokens !== undefined;
+  if (sized && (!Number.isInteger(args.promptTokens) || args.promptTokens! < 1 || args.promptTokens! > 0xffff_ffff)) {
+    throw new Error("prompt token bound out of range");
+  }
+  const maxPrompt = inParts
+    ? MAX_PROMPT_PARTS * PROMPT_PART_LEN - TAG_LEN
+    : maxPrivatePromptLen(keys.length, MAX_AI_REQUEST_PAYLOAD_LEN_H19, sized);
   if (prompt.length > maxPrompt) {
     throw new Error(`prompt of ${prompt.length} bytes does not fit (maximum ${maxPrompt} for ${keys.length} recipients)`);
   }
@@ -276,7 +362,7 @@ export function sealRequest(args: SealRequestArgs): string {
   });
   const envelopeHeader = concat(
     PRIVATE_MAGIC,
-    new Uint8Array([PRIVATE_VERSION]),
+    new Uint8Array([inParts ? PRIVATE_VERSION_SPLIT : sized ? PRIVATE_VERSION_SIZED : PRIVATE_VERSION]),
     ephemeralPubkey,
     nonce,
     new Uint8Array([keys.length]),
@@ -284,7 +370,14 @@ export function sealRequest(args: SealRequestArgs): string {
   );
   const promptKey = hkdf32(salt, rootKey, INFO_PROMPT);
   const ciphertext = chacha20poly1305(promptKey, nonce, concat(header, envelopeHeader)).encrypt(prompt);
-  return bytesToHex(concat(header, envelopeHeader, ciphertext));
+  const bound = new Uint8Array(sized ? 4 : 0);
+  if (sized) new DataView(bound.buffer).setUint32(0, args.promptTokens!, true);
+  if (!inParts) return { payload: concat(header, envelopeHeader, bound, ciphertext), sealed: new Uint8Array(0) };
+  const list = new Uint8Array(4);
+  new DataView(list.buffer).setUint32(0, ciphertext.length, true);
+  const hashes: Uint8Array[] = [];
+  for (let at = 0; at < ciphertext.length; at += PROMPT_PART_LEN) hashes.push(sha256(ciphertext.subarray(at, at + PROMPT_PART_LEN)));
+  return { payload: concat(header, envelopeHeader, bound, list, ...hashes), sealed: ciphertext };
 }
 
 /** Runs `open` under schedule 2 then 1; the AEAD tag tells which one sealed the request. */
@@ -307,14 +400,17 @@ export function openOwnPromptBytes(secret: Uint8Array, payload: Uint8Array): Uin
   if (prompt.length < REQUEST_ENVELOPE_HEADER_LEN || compareBytes(prompt.subarray(0, 4), PRIVATE_MAGIC) !== 0) {
     throw new Error("not a private-inference envelope");
   }
-  if (prompt[4] !== PRIVATE_VERSION) throw new Error("unsupported envelope version");
+  const version = prompt[4];
+  if (version === PRIVATE_VERSION_SPLIT) throw new Error("the prompt of this request is sent in parts");
+  if (version !== PRIVATE_VERSION && version !== PRIVATE_VERSION_SIZED) throw new Error("unsupported envelope version");
   const nonce = prompt.subarray(38, 50);
   const headerLen = REQUEST_ENVELOPE_HEADER_LEN + prompt[50] * RECIPIENT_ENTRY_LEN;
-  if (prompt.length < headerLen + TAG_LEN) throw new Error("truncated envelope");
+  const cipherAt = headerLen + (version === PRIVATE_VERSION_SIZED ? 4 : 0);
+  if (prompt.length < cipherAt + TAG_LEN) throw new Error("truncated envelope");
   const aad = concat(payload.subarray(0, AI_REQUEST_HEADER_LEN), prompt.subarray(0, headerLen));
   const plain = underEitherSchedule((schedule) => {
     const promptKey = hkdf32(scheduleSalt(schedule), rootKeyOf(secret, schedule), INFO_PROMPT);
-    return chacha20poly1305(promptKey, nonce, aad).decrypt(prompt.subarray(headerLen));
+    return chacha20poly1305(promptKey, nonce, aad).decrypt(prompt.subarray(cipherAt));
   });
   return plain;
 }
@@ -324,8 +420,28 @@ export function openResponse(secret: Uint8Array, requestIdHex: string, responder
   return new TextDecoder().decode(openResponseBytes(secret, requestIdHex, responderEscrowHex, body));
 }
 
-/** `openResponse` without the text decoding: the answer bytes. */
+/** `openResponse` without the text decoding: the answer bytes. A compressed answer stays compressed. */
 export function openResponseBytes(secret: Uint8Array, requestIdHex: string, responderEscrowHex: string, body: Uint8Array): Uint8Array {
+  return splitAnswer(openResponsePlain(secret, requestIdHex, responderEscrowHex, body)).text;
+}
+
+/** `openResponseBytes` that also inflates a compressed answer (H19). */
+export async function openResponseInflated(
+  secret: Uint8Array,
+  requestIdHex: string,
+  responderEscrowHex: string,
+  body: Uint8Array
+): Promise<Uint8Array> {
+  return splitAnswer(await inflateAnswer(openResponsePlain(secret, requestIdHex, responderEscrowHex, body))).text;
+}
+
+/** `openResponseInflated` decoded as text. */
+export async function openResponseText(secret: Uint8Array, requestIdHex: string, responderEscrowHex: string, body: Uint8Array): Promise<string> {
+  return new TextDecoder().decode(await openResponseInflated(secret, requestIdHex, responderEscrowHex, body));
+}
+
+/** The decrypted answer body, before inflating and splitting. */
+function openResponsePlain(secret: Uint8Array, requestIdHex: string, responderEscrowHex: string, body: Uint8Array): Uint8Array {
   if (body.length < RESPONSE_ENVELOPE_HEADER_LEN + TAG_LEN || compareBytes(body.subarray(0, 4), PRIVATE_MAGIC) !== 0) {
     throw new Error("not a private-inference envelope");
   }
@@ -341,7 +457,7 @@ export function openResponseBytes(secret: Uint8Array, requestIdHex: string, resp
         : hkdf32(KDF_SALT_V1, rootKey, INFO_RESPONSE, responder);
     return chacha20poly1305(key, nonce, aad).decrypt(body.subarray(RESPONSE_ENVELOPE_HEADER_LEN));
   });
-  return splitAnswer(plain).text;
+  return plain;
 }
 
 const TOKENS_MAGIC = new TextEncoder().encode("KXTK");
