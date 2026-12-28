@@ -28,6 +28,15 @@ export interface MarketData {
   updated_ms: number;
 }
 
+/** KRX rate the node prices requests at (H19), in 1e-10 USD per KRX. */
+export interface KrxRate {
+  block_hash: string;
+  daa_score: number;
+  active: boolean;
+  rate: number;
+  accepted_rate: number;
+}
+
 export interface ServiceProvider {
   tier: number;
   model_id: string;
@@ -86,6 +95,7 @@ export interface ExplorerApi {
   inferencesServed: (addr: string) => Promise<InferencesServed>;
   transaction: (id: string) => Promise<Record<string, unknown>>;
   block: (hash: string) => Promise<Block>;
+  krxRate: () => Promise<KrxRate>;
   aiProviders: () => Promise<AiProviders>;
   inferenceResult: (txId: string) => Promise<InferenceResult>;
 }
@@ -105,6 +115,7 @@ export function explorerApi(networkId: string): ExplorerApi {
     inferencesServed: (addr) => get(`/api/v1/addresses/${e(addr)}/inferences-served`),
     transaction: (id) => get(`/api/v1/transactions/${e(id)}`),
     block: (hash) => get(`/api/v1/blocks/${e(hash)}`),
+    krxRate: () => get("/api/v1/krx-rate"),
     aiProviders: () => get("/api/v1/ai/providers"),
     inferenceResult: (txId) => get(`/api/v1/inference/${e(txId)}`),
   };
