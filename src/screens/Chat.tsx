@@ -5,12 +5,14 @@ import { wallet, formatKrx } from "../lib/wallet";
 import { useWalletState } from "../lib/useWallet";
 import { Select } from "../components/Select";
 import { MIN_AI_REQUEST_PRIORITY_FEE, h14ActivationDaa, h15ActivationDaa } from "../lib/aiRequest";
-import { ALL_MODELS, lineupAt, TierModel } from "../lib/lineup";
-import { decodeDecisionAnswer, DecisionKind, encodeDecisionRequest, formatDecision, parseOptions } from "../lib/decision";
+import { ALL_MODELS, announcedTokens, isH19Active, KRX_RATE_INITIAL, lineupAt, requestPriceH19, TierModel } from "../lib/lineup";
+import { decodeDecisionAnswer, DecisionKind, encodeDecisionRequest, formatDecision, MAX_DECISION_OPTIONS, parseOptions } from "../lib/decision";
+import { decisionTokenEstimate, tokenEstimate } from "../lib/tokenEstimate";
 import { BLOCKED_MINOR_MESSAGE, isBlockedMinorSexual } from "../lib/contentGuard";
 import { AiProviders, explorerApi, explorerBase } from "../lib/explorerApi";
 import {
-  bytesToHex, cohortSeed, compressPrompt, deriveRequestSecret, hexToBytes, maxPrivatePromptLen, maxRequestPayloadLen, openResponse, openResponseBytes, sealRecipients, sealRequest,
+  bytesToHex, cohortSeed, compressBytes, compressPrompt, deriveRequestSecret, hexToBytes, maxPrivatePromptLen, maxRequestPayloadLen, openResponseBytes,
+  openResponseText, sealRecipients, sealRequest, sealRequestInParts, SealRequestArgs,
 } from "../lib/privateInference";
 import { byteLength, ChatMessage, composePrompt, Conversation, loadConversations, saveConversations } from "../lib/chatStore";
 import { buildKeryxContext, fetchLiveFacts, isKeryxQuestion, namesKeryx } from "../lib/keryxContext";
@@ -20,14 +22,18 @@ import {
 } from "../lib/webSearch";
 
 const MIN_PRIORITY_FEE_SOMPI = Number(MIN_AI_REQUEST_PRIORITY_FEE);
-// Context every tier's engine is expected to hold.
-const CONTEXT_TOKENS = 32_768;
-const FLAT_CAP_TOKENS = 2_048;
+// Before First Contact every engine holds 32k and answers stay under 2 048 tokens; from it each
+// tier holds its own context and answers may reach 4 096 tokens.
+const LEGACY_CONTEXT_TOKENS = 32_768;
+const capTokensFor = (h19: boolean) => (h19 ? 4_096 : 2_048);
+const contextFor = (model: TierModel, h19: boolean) => (h19 && model.context ? model.context : LEGACY_CONTEXT_TOKENS);
 // Tokens kept free beside the prompt and the answer (chat template, tokenizer drift).
 const CONTEXT_MARGIN_TOKENS = 512;
 const BYTES_PER_TOKEN = 3;
+// Densest an attached facts or web block reads, in bytes per estimated token.
+const ATTACHED_BYTES_PER_TOKEN = 2.5;
 const CONTINUE_PROMPT = "Continue exactly where you stopped.";
-const FACTS_BUDGET_BYTES = 3_500;
+const FACTS_BUDGET_BYTES = 9_000;
 const WEB_BUDGET_BYTES = 2_600;
 const WEB_MIN_BYTES = 700;
 const POLL_MS = 2_000;
@@ -51,11 +57,57 @@ function normalizeTicker(text: string): string {
     );
 }
 const rewardFor = (model: TierModel) => Math.round(model.minKrx * 1e8);
-const costFor = (model: TierModel) => rewardFor(model) + MIN_PRIORITY_FEE_SOMPI;
-const flatCapFor = (promptBytes: number) =>
-  Math.max(256, Math.min(FLAT_CAP_TOKENS, CONTEXT_TOKENS - Math.ceil(promptBytes / BYTES_PER_TOKEN) - 128));
+/** Attempts per request part before the request is given up. */
+const PART_ATTEMPTS = 3;
+/** Largest prompt an H19 request to `model` sends in parts: two sealed bytes per token of its context. */
+const splitRoomFor = (model: TierModel) => (model.context ? 2 * model.context - 16 : 0);
+const flatCapFor = (model: TierModel, h19: boolean, promptBytes: number) =>
+  Math.max(256, Math.min(capTokensFor(h19), contextFor(model, h19) - Math.ceil(promptBytes / BYTES_PER_TOKEN) - 128));
 /** Prompt bytes the context takes next to a full-length answer. */
-const PROMPT_BUDGET = (CONTEXT_TOKENS - FLAT_CAP_TOKENS - CONTEXT_MARGIN_TOKENS) * BYTES_PER_TOKEN;
+const promptBudgetFor = (model: TierModel, h19: boolean) =>
+  (contextFor(model, h19) - capTokensFor(h19) - CONTEXT_MARGIN_TOKENS) * BYTES_PER_TOKEN;
+/** The miner is stateless and the model has no clock: every prompt opens with the time. */
+function dateLineOf(clock: Date): string {
+  return `Current date and time: ${clock.toUTCString().replace(/:\d\d GMT$/, " UTC")} (${clock.toISOString().slice(0, 10)}). ` +
+    "Mention it only when the question is about the date, the day or the time.\n\n";
+}
+/** Placed right before the conversation: the blocks above are in English, the user may not be. */
+const guidanceFor = (web: boolean) =>
+  "Reply in the language of the user's message below, whatever the language of the material above. " +
+  "Do not introduce yourself and do not describe the Keryx network unless the user asks about it. " +
+  (web
+    ? "\n\n"
+    : "No web search was made for this message: never claim you searched the web, cite online sources " +
+      "or give live figures you do not have.\n\n");
+/** Last line of the prompt: the reply language, written in that language. */
+function replyTailOf(question: string): string {
+  const line = replyLanguageLine(question);
+  return line ? `\n\n${line}` : "";
+}
+/** Earlier exchanges a message carries; a retry with the web leaves the last one out. */
+const historyOf = (thread: ChatMessage[], retryWeb: boolean) =>
+  (retryWeb ? thread.slice(0, -1) : thread)
+    .filter((m) => m.status === "answered" && m.answer && !m.decision)
+    .map((m) => ({ question: m.question, answer: m.answer as string }));
+/** Whether a typed message is searched. One naming Keryx is answered from the Keryx facts unless a search is asked for. */
+function plansWeb(text: string, mode: WebMode): boolean {
+  const keryxOnly = namesKeryx(text) && !isSearchRequest(text) && stripWebPrefix(text) === text.trim();
+  return mode !== "off" && (mode === "on" || (!keryxOnly && wantsWeb(text)));
+}
+interface Override {
+  question: string;
+  retryWeb?: boolean;
+}
+interface BuiltPrompt {
+  encoded: string | Uint8Array;
+  /** Prompt tokens the request announces. */
+  promptTokens: number;
+  used: number;
+  factsBlock: string;
+  sources: ChatMessage["sources"];
+  tokens: number;
+}
+
 const newId = () => bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
 const titleOf = (question: string) => (question.length > 42 ? question.slice(0, 42).trimEnd() + "…" : question);
 const krx = (sompi: number) => formatKrx(BigInt(sompi));
@@ -146,6 +198,19 @@ export function Chat({ onClose }: { onClose: () => void }) {
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [providers, setProviders] = useState<AiProviders | null>(null);
+  /** KRX rate of the network; null until the node gave one. */
+  const [krxRate, setKrxRate] = useState<number | null>(null);
+  const chosenModel = useRef<string | null>(null);
+  /** A built message that costs more than shown, waiting for the user. */
+  const [priceAsk, setPriceAsk] = useState<{ cost: number; shown: number } | null>(null);
+  const priceAnswer = useRef<((send: boolean) => void) | null>(null);
+  const answerPrice = useCallback((send: boolean) => {
+    priceAnswer.current?.(send);
+    priceAnswer.current = null;
+    setPriceAsk(null);
+  }, []);
+  // Leaving the chat refuses the price: the send must not stay open.
+  useEffect(() => () => priceAnswer.current?.(false), []);
   const lastCohort = useRef<Map<number, { cohort: string[]; window: string[]; at: number }>>(new Map());
   const [nowMs, setNowMs] = useState(0);
 
@@ -162,6 +227,14 @@ export function Chat({ onClose }: { onClose: () => void }) {
   const lineup = lineupAt(networkId, w.nodeDaa != null ? daa : null);
   const model = lineup[Math.min(tier, lineup.length - 1)];
   const decision = model.decision;
+
+  // A pick holds only while its model is in the current lineup, whatever its tier there.
+  useEffect(() => {
+    if (chosenModel.current === null) return;
+    const t = lineup.findIndex((m) => m.model === chosenModel.current);
+    if (t >= 0) setTier(t);
+    else setTierChosen(false);
+  }, [lineup]);
 
   // ── Local history ──────────────────────────────────────────────────────────
 
@@ -197,12 +270,16 @@ export function Chat({ onClose }: { onClose: () => void }) {
         .aiProviders()
         .then((p) => {
           setProviders(p);
-          for (let t = 0; t < 8; t++) {
+          for (const t of new Set(p.cohort.map((x) => x.tier))) {
             const cohort = p.cohort.filter((x) => x.tier === t).map((x) => x.escrow_pubkey);
             if (cohort.length > 0)
               lastCohort.current.set(t, { cohort, window: p.window.filter((x) => x.tier === t).map((x) => x.escrow_pubkey), at: Date.now() });
           }
         })
+        .catch(() => {});
+      api
+        .krxRate()
+        .then((r) => setKrxRate(r.active ? r.rate : null))
         .catch(() => {});
     };
     load();
@@ -260,7 +337,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
                 text = formatted;
                 choice = decoded.scores.indexOf(Math.max(...decoded.scores));
               } else {
-                text = openResponse(secret, message.id, response.responder_pubkey, hexToBytes(response.body));
+                text = await openResponseText(secret, message.id, response.responder_pubkey, hexToBytes(response.body));
               }
               opened.push({ text, responder: response.responder_pubkey, choice });
             } catch {
@@ -307,23 +384,55 @@ export function Chat({ onClose }: { onClose: () => void }) {
 
   const gateDaa = h14ActivationDaa(networkId);
   const gateOpen = w.nodeDaa != null && BigInt(w.nodeDaa) >= gateDaa;
-  const cost = costFor(model);
+  const h19 = isH19Active(networkId, w.nodeDaa != null ? daa : null);
+  const parsedOptions = parseOptions(decisionKind, decisionOptions);
+  // Size of a text prompt as `send` builds it, with the facts and web blocks at their largest.
+  const textQuote = (override?: Override) => {
+    const question = (override?.question ?? stripWebPrefix(draft)).trim();
+    const retryWeb = !!override?.retryWeb;
+    const continuing = !!override && !retryWeb;
+    const history = historyOf(active?.messages ?? [], retryWeb);
+    const web = retryWeb || (!override && plansWeb(draft, webMode));
+    const attached =
+      (!continuing && isKeryxQuestion(question, history[history.length - 1]) ? FACTS_BUDGET_BYTES : 0) + (web ? WEB_BUDGET_BYTES : 0);
+    const frame = dateLineOf(new Date()) + guidanceFor(false) + replyTailOf(question);
+    const budget = promptBudgetFor(model, true) - attached - byteLength(frame);
+    const text = frame + composePrompt(history, question, budget, continuing).prompt;
+    return { bytes: byteLength(text) + attached, tokens: tokenEstimate(text) + Math.ceil(attached / ATTACHED_BYTES_PER_TOKEN) };
+  };
+  // The encoder refuses an empty list: options still to be typed count as one blank.
+  const pricedOptions = parsedOptions.length > 0 ? parsedOptions.slice(0, MAX_DECISION_OPTIONS) : [{ key: "", description: "" }];
+  const costFor = (override?: Override) => {
+    if (!h19) return rewardFor(model) + MIN_PRIORITY_FEE_SOMPI;
+    // A decision generates no tokens: it pays for its prompt alone, as `send` prices it.
+    const request = decision
+      ? { kind: decisionKind, state: decisionState.trim(), instructions: draft.trim(), options: pricedOptions }
+      : null;
+    const answer = request ? 0 : capTokensFor(true);
+    const text = request ? null : textQuote(override);
+    const size = request ? encodeDecisionRequest(request).length : text!.bytes;
+    const estimate = request ? decisionTokenEstimate(request, model.tier) : text!.tokens;
+    const { reward, fee } = requestPriceH19(model, size, announcedTokens(model, estimate, answer), answer, krxRate ?? KRX_RATE_INITIAL);
+    return reward + fee;
+  };
+  const costRef = useRef(costFor);
+  costRef.current = costFor;
+  const cost = useMemo(() => costFor(), [draft, model, active, h19, krxRate, webMode, decisionKind, decisionState, decisionOptions]);
   const miners = minersOf(providers, model.tier);
   const balance = w.balance.mature;
   const hasFunds = balance > BigInt(cost);
-  const optionsReady = !decision || decisionKind === "yesno" || parseOptions(decisionKind, decisionOptions).length >= 2;
-  const canSend = !!walletKey && draft.trim().length > 0 && !sending && gateOpen && (miners ?? 0) > 0 && hasFunds && optionsReady;
+  const optionsReady = !decision || decisionKind === "yesno" || parsedOptions.length >= 2;
+  const canSend = !!walletKey && draft.trim().length > 0 && !sending && gateOpen && (miners ?? 0) > 0 && hasFunds && optionsReady && (!h19 || krxRate !== null);
 
   // `override` sends a fixed question instead of the draft: the Continue button, or with `retryWeb`
   // the last question again with a web search, its answer left out of the context.
   const send = useCallback(
-    async (override?: { question: string; retryWeb?: boolean }) => {
+    async (override?: Override) => {
       if (!walletKey) return;
       const question = (override?.question ?? (decision ? draft : stripWebPrefix(draft))).trim();
       const tier = model.tier;
       const decisionInfo = decision && !override ? { kind: decisionKind, options: parseOptions(decisionKind, decisionOptions) } : undefined;
-      const requestReward = rewardFor(model);
-      const requestCost = requestReward + MIN_PRIORITY_FEE_SOMPI;
+      const shownCost = costRef.current(override);
       if (!question) return;
       // Refused before sealing: nothing is sent and nothing is paid.
       const guarded = decisionInfo
@@ -338,6 +447,26 @@ export function Chat({ onClose }: { onClose: () => void }) {
       setError(null);
       try {
         const [info, firstLive] = await Promise.all([api.info().catch(() => null), api.aiProviders()]);
+        const nodeDaa = wallet.nodeDaa;
+        const sendH19 = isH19Active(networkId, nodeDaa != null ? Number(nodeDaa) : null);
+        const network = sendH19 ? await api.krxRate() : null;
+        if (network && !network.active) throw new Error("The network has no KRX rate yet. Try again in a moment. Nothing has been sent.");
+        const legacyPrice = { reward: rewardFor(model), fee: MIN_PRIORITY_FEE_SOMPI };
+        const priceAtRate = (promptBytes: number, promptTokens: number, answerTokens: number) =>
+          requestPriceH19(model, promptBytes, promptTokens, answerTokens, network!.rate);
+        const decisionRequest = decisionInfo
+          ? { kind: decisionInfo.kind, state: decisionState.trim(), instructions: question, options: decisionInfo.options }
+          : null;
+        const decisionBytes = decisionRequest ? encodeDecisionRequest(decisionRequest) : null;
+        const decisionTokens = decisionRequest ? announcedTokens(model, decisionTokenEstimate(decisionRequest, tier), 0) : 0;
+        // The inputs are chosen for the decision or the largest text prompt; the price is set once the prompt is built.
+        const most = !sendH19
+          ? legacyPrice
+          : decisionBytes
+            ? priceAtRate(decisionBytes.length, decisionTokens, 0)
+            : priceAtRate(promptBudgetFor(model, true), announcedTokens(model, contextFor(model, true), 0), capTokensFor(true));
+        const shownFee = sendH19 ? Math.ceil(shownCost / 10) : legacyPrice.fee;
+        const priceOf = ({ reward, fee }: typeof most) => ({ rewardSompi: BigInt(reward), feeSompi: BigInt(fee) });
         // The cohort read can come back empty for a moment; ask again before giving up.
         let live = firstLive;
         for (let attempt = 0; attempt < 2 && !live.cohort.some((p) => p.tier === tier); attempt++) {
@@ -360,122 +489,135 @@ export function Chat({ onClose }: { onClose: () => void }) {
         if (cohort.length === 0) {
           throw new Error(`No miner is serving ${model.model} right now. Nothing has been sent.`);
         }
-        const contextRoom = PROMPT_BUDGET - 1_024;
-        if (!decisionInfo && byteLength(question) > contextRoom) {
-          throw new Error(
-            `This message is too long for ${model.model}: ${byteLength(question)} bytes, about ${contextRoom} fit in its context. Nothing has been sent.`,
-          );
-        }
-
         let seed: Uint8Array = new Uint8Array();
         let recipients: string[] = [];
-        let tokens = decisionInfo ? 0 : FLAT_CAP_TOKENS;
-        let used = 0;
-        let factsBlock = "";
-        let sources: ChatMessage["sources"];
+        let built!: BuiltPrompt;
+        let requestCost = 0;
+        let parts: Uint8Array[] = [];
 
         const { txId } = await wallet.submitSealedInference({
-          rewardSompi: BigInt(requestReward),
-          feeSompi: BigInt(MIN_PRIORITY_FEE_SOMPI),
+          most: priceOf(most),
+          shown: priceOf(sendH19 ? { reward: shownCost - shownFee, fee: shownFee } : legacyPrice),
+          h19: sendH19,
           seal: async (inputs) => {
             // The first input seeds the target cohort, so the inputs are fixed before sealing.
             seed = cohortSeed(inputs[0].transactionId, inputs[0].index);
             recipients = sealRecipients(seed, cohort, windowKeys);
-            const room = maxPrivatePromptLen(recipients.length, maxRequestPayloadLen(inputs.length));
-            const sealWith = (prompt: string | Uint8Array, maxTokens: number) =>
-              sealRequest({
-                modelIdHex: model.id,
-                maxTokens,
-                inferenceRewardSompi: requestReward,
-                priorityFeeSompi: MIN_PRIORITY_FEE_SOMPI,
-                prompt,
-                recipientsHex: recipients,
-                secret: deriveRequestSecret(walletKey.privateKeyHex, seed),
-                schedule: w.nodeDaa != null && BigInt(w.nodeDaa) >= h15ActivationDaa(networkId) ? 2 : 1,
-              });
+            const room = maxPrivatePromptLen(recipients.length, maxRequestPayloadLen(inputs.length, sendH19), sendH19);
             // A decision carries its encoded request alone: no history, no facts, no web.
-            if (decisionInfo) {
-              const bytes = encodeDecisionRequest({ kind: decisionInfo.kind, state: decisionState.trim(), instructions: question, options: decisionInfo.options });
-              if (bytes.length > room) throw new Error(`This decision is too long: ${bytes.length} bytes, about ${room} fit. Nothing has been sent.`);
-              return sealWith(bytes, 0);
-            }
-            if (byteLength(question) > room && (await compressPrompt(question)).length > room) {
-              throw new Error(`This message is too long: ${byteLength(question)} bytes, too large even compressed. Nothing has been sent.`);
-            }
-            const thread = conversationsRef.current.find((c) => c.id === activeId)?.messages ?? [];
-            const retryWeb = !!override?.retryWeb;
-            const continuing = !!override && !retryWeb;
-            const history = (retryWeb ? thread.slice(0, -1) : thread)
-              .filter((m) => m.status === "answered" && m.answer && !m.decision)
-              .map((m) => ({ question: m.question, answer: m.answer as string }));
-            // Facts about Keryx ride along silently when the question, or the last exchange, is about it.
-            const withFacts = !continuing && isKeryxQuestion(question, history[history.length - 1]);
-            let promptBudget = PROMPT_BUDGET;
-            if (withFacts) {
-              const liveFacts = await fetchLiveFacts(api, question, live, info);
-              factsBlock = buildKeryxContext(question, liveFacts, Math.min(FACTS_BUDGET_BYTES, promptBudget - byteLength(question) - 256));
-              promptBudget -= byteLength(factsBlock);
-            }
-            // Auto mode searches every message but small talk, writing tasks, calculations and pasted
-            // material; the search query leaves the wallet in clear through the relay, the request stays sealed.
-            let webBlock = "";
-            const asked = retryWeb ? question : draft;
-            const previous = (retryWeb ? thread.slice(0, -1) : thread).filter((m) => !m.decision).slice(-1)[0];
-            // A question naming Keryx is answered from the Keryx facts unless a search is asked for.
-            const keryxOnly = namesKeryx(asked) && !isSearchRequest(asked) && stripWebPrefix(asked) === asked.trim();
-            const withWeb = retryWeb || (!override && webMode !== "off" && (webMode === "on" || (!keryxOnly && wantsWeb(draft))));
-            if (withWeb) {
-              const webCap = Math.min(WEB_BUDGET_BYTES, promptBudget - byteLength(question) - 256);
-              if (webCap >= WEB_MIN_BYTES) {
-                setSearching(true);
-                try {
-                  const found = await searchWeb(asked, DEFAULT_WEB_ENDPOINT, previous?.question);
-                  const built = buildWebContext(found, webCap);
-                  webBlock = built.block;
-                  if (built.sources.length > 0) sources = built.sources;
-                } catch (e) {
-                  // The answer still goes out without the web; the user sees why.
-                  setError(`Web search skipped: ${e instanceof Error ? e.message : String(e)}`);
-                } finally {
-                  setSearching(false);
-                }
-                promptBudget -= byteLength(webBlock);
+            const decisionPrompt = async (): Promise<BuiltPrompt> => {
+              let bytes = decisionBytes!;
+              if (sendH19 && bytes.length > room) {
+                const packed = await compressBytes(bytes);
+                if (packed.length < bytes.length) bytes = packed;
               }
+              const fits = Math.max(room, sendH19 ? splitRoomFor(model) : 0);
+              if (bytes.length > fits) throw new Error(`This decision is too long: ${bytes.length} bytes, about ${fits} fit. Nothing has been sent.`);
+              return { encoded: bytes, promptTokens: decisionTokens, used: 0, factsBlock: "", sources: undefined, tokens: 0 };
+            };
+            const textPrompt = async (): Promise<BuiltPrompt> => {
+              const contextRoom = promptBudgetFor(model, sendH19) - 1_024;
+              if (byteLength(question) > contextRoom) {
+                throw new Error(
+                  `This message is too long for ${model.model}: ${byteLength(question)} bytes, about ${contextRoom} fit in its context. Nothing has been sent.`
+                );
+              }
+              if (byteLength(question) > room && (await compressPrompt(question)).length > room) {
+                throw new Error(`This message is too long: ${byteLength(question)} bytes, too large even compressed. Nothing has been sent.`);
+              }
+              const thread = conversationsRef.current.find((c) => c.id === activeId)?.messages ?? [];
+              const retryWeb = !!override?.retryWeb;
+              const continuing = !!override && !retryWeb;
+              const history = historyOf(thread, retryWeb);
+              // Facts about Keryx ride along silently when the question, or the last exchange, is about it.
+              const withFacts = !continuing && isKeryxQuestion(question, history[history.length - 1]);
+              let factsBlock = "";
+              let promptBudget = promptBudgetFor(model, sendH19);
+              if (withFacts) {
+                const liveFacts = await fetchLiveFacts(api, question, live, info);
+                factsBlock = buildKeryxContext(question, liveFacts, Math.min(FACTS_BUDGET_BYTES, promptBudget - byteLength(question) - 256));
+                promptBudget -= byteLength(factsBlock);
+              }
+              // Auto mode searches every message but small talk, writing tasks, calculations and pasted
+              // material; the search query leaves the wallet in clear through the relay, the request stays sealed.
+              let webBlock = "";
+              let sources: ChatMessage["sources"];
+              const asked = retryWeb ? question : draft;
+              const previous = (retryWeb ? thread.slice(0, -1) : thread).filter((m) => !m.decision).slice(-1)[0];
+              const withWeb = retryWeb || (!override && plansWeb(draft, webMode));
+              if (withWeb) {
+                const webCap = Math.min(WEB_BUDGET_BYTES, promptBudget - byteLength(question) - 256);
+                if (webCap >= WEB_MIN_BYTES) {
+                  setSearching(true);
+                  try {
+                    const found = await searchWeb(asked, DEFAULT_WEB_ENDPOINT, previous?.question);
+                    const built = buildWebContext(found, webCap);
+                    webBlock = built.block;
+                    if (built.sources.length > 0) sources = built.sources;
+                  } catch (e) {
+                    // The answer still goes out without the web; the user sees why.
+                    setError(`Web search skipped: ${e instanceof Error ? e.message : String(e)}`);
+                  } finally {
+                    setSearching(false);
+                  }
+                  promptBudget -= byteLength(webBlock);
+                }
+              }
+              const dateLine = dateLineOf(new Date());
+              const guidance = guidanceFor(!!webBlock);
+              const tail = replyTailOf(question);
+              promptBudget -= byteLength(dateLine) + byteLength(guidance) + byteLength(tail);
+              const head = dateLine + factsBlock + webBlock + guidance;
+              let composed = composePrompt(history, question, promptBudget, continuing);
+              let prompt = head + composed.prompt + tail;
+              // Past the payload room the prompt goes compressed; still too large, older exchanges give way.
+              let encoded: string | Uint8Array = prompt;
+              while (byteLength(prompt) > room) {
+                encoded = await compressPrompt(prompt);
+                if (encoded.length <= room) break;
+                if (composed.used === 0) throw new Error("This message and its context are too large even compressed. Nothing has been sent.");
+                promptBudget = Math.floor(byteLength(composed.prompt) * Math.min(0.9, room / encoded.length));
+                composed = composePrompt(history, question, promptBudget, continuing);
+                prompt = head + composed.prompt + tail;
+                encoded = prompt;
+              }
+              const answer = flatCapFor(model, sendH19, byteLength(prompt));
+              return {
+                encoded, promptTokens: announcedTokens(model, tokenEstimate(prompt), answer), used: composed.used, factsBlock, sources,
+                tokens: answer,
+              };
+            };
+            built = decisionInfo ? await decisionPrompt() : await textPrompt();
+            const { encoded, promptTokens, tokens } = built;
+            const encodedBytes = typeof encoded === "string" ? byteLength(encoded) : encoded.length;
+            const price = sendH19 ? priceAtRate(encodedBytes, promptTokens, tokens) : legacyPrice;
+            requestCost = price.reward + price.fee;
+            if (
+              requestCost > shownCost &&
+              !(await new Promise<boolean>((answer) => {
+                priceAnswer.current = answer;
+                setPriceAsk({ cost: requestCost, shown: shownCost });
+              }))
+            ) {
+              throw new Error("Nothing has been sent.");
             }
-            // The miner is stateless and the model has no clock: every prompt opens with the time.
-            const clock = new Date();
-            const dateLine =
-              `Current date and time: ${clock.toUTCString().replace(/:\d\d GMT$/, " UTC")} (${clock.toISOString().slice(0, 10)}). ` +
-              "Mention it only when the question is about the date, the day or the time.\n\n";
-            // Placed right before the conversation: the blocks above are in English, the user may not be.
-            const guidance =
-              "Reply in the language of the user's message below, whatever the language of the material above. " +
-              "Do not introduce yourself and do not describe the Keryx network unless the user asks about it. " +
-              (webBlock
-                ? "\n\n"
-                : "No web search was made for this message: never claim you searched the web, cite online sources " +
-                  "or give live figures you do not have.\n\n");
-            // Last line of the prompt: the reply language, written in that language.
-            const replyIn = replyLanguageLine(question);
-            const tail = replyIn ? `\n\n${replyIn}` : "";
-            promptBudget -= byteLength(dateLine) + byteLength(guidance) + byteLength(tail);
-            const head = dateLine + factsBlock + webBlock + guidance;
-            let composed = composePrompt(history, question, promptBudget, continuing);
-            let prompt = head + composed.prompt + tail;
-            // Past the payload room the prompt goes compressed; still too large, older exchanges give way.
-            let encoded: string | Uint8Array = prompt;
-            while (byteLength(prompt) > room) {
-              encoded = await compressPrompt(prompt);
-              if (encoded.length <= room) break;
-              if (composed.used === 0) throw new Error("This message and its context are too large even compressed. Nothing has been sent.");
-              promptBudget = Math.floor(byteLength(composed.prompt) * Math.min(0.9, room / encoded.length));
-              composed = composePrompt(history, question, promptBudget, continuing);
-              prompt = head + composed.prompt + tail;
-              encoded = prompt;
+            const sealArgs: SealRequestArgs = {
+              modelIdHex: model.id,
+              maxTokens: tokens,
+              inferenceRewardSompi: price.reward,
+              priorityFeeSompi: price.fee,
+              prompt: encoded,
+              recipientsHex: recipients,
+              secret: deriveRequestSecret(walletKey.privateKeyHex, seed),
+              schedule: nodeDaa != null && nodeDaa >= h15ActivationDaa(networkId) ? 2 : 1,
+              promptTokens: sendH19 ? promptTokens : undefined,
+            };
+            if (sendH19 && encodedBytes > room) {
+              const split = sealRequestInParts({ ...sealArgs, promptTokens });
+              parts = split.parts;
+              return { ...priceOf(price), payloadHex: split.payloadHex };
             }
-            used = composed.used;
-            tokens = flatCapFor(byteLength(prompt));
-            return sealWith(encoded, tokens);
+            return { ...priceOf(price), payloadHex: sealRequest(sealArgs) };
           },
         });
 
@@ -483,15 +625,15 @@ export function Chat({ onClose }: { onClose: () => void }) {
           id: txId,
           question,
           model: model.name,
-          maxTokens: tokens,
+          maxTokens: built.tokens,
           costSompi: requestCost,
           sentAt: Date.now(),
           seedHex: bytesToHex(seed),
           recipients: recipients.length,
-          contextUsed: used,
+          contextUsed: built.used,
           status: "pending",
-          factsBytes: byteLength(factsBlock) || undefined,
-          sources,
+          factsBytes: byteLength(built.factsBlock) || undefined,
+          sources: built.sources,
           decision: decisionInfo,
         };
         const now = Date.now();
@@ -504,12 +646,32 @@ export function Chat({ onClose }: { onClose: () => void }) {
         setActiveId(conversationId);
         if (!override) setDraft("");
         setNowMs(now);
+        // A request missing a part is cancelled after about a minute and its reward burned.
+        sending: for (const [index, data] of parts.entries()) {
+          for (let attempt = 1; ; attempt++) {
+            try {
+              await wallet.submitRequestPart(txId, index, data);
+              break;
+            } catch (e) {
+              if (attempt >= PART_ATTEMPTS) {
+                patchMessage(message.id, {
+                  status: "failed",
+                  error:
+                    `Part ${index + 1} of ${parts.length} of this request was refused: ${e instanceof Error ? e.message : String(e)}. ` +
+                    "Without it the network cancels the request within a minute.",
+                });
+                break sending;
+              }
+              await new Promise((r) => setTimeout(r, 1_000));
+            }
+          }
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       }
       setSending(false);
     },
-    [walletKey, draft, model, decision, decisionKind, decisionOptions, decisionState, activeId, webMode, api],
+    [walletKey, draft, model, decision, decisionKind, decisionOptions, decisionState, activeId, webMode, api, networkId, patchMessage],
   );
 
   const removeConversation = (id: string) => {
@@ -585,7 +747,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
         {/* ── Thread ────────────────────────────────────────────────────────── */}
         <section className="flex min-w-0 flex-1 flex-col">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-keryx-border px-4 py-2.5 text-xs">
-            <label className="flex items-center gap-2 text-keryx-dim">
+            <div className="flex items-center gap-2 text-keryx-dim">
               Model
               <Select
                 value={String(model.tier)}
@@ -598,12 +760,14 @@ export function Chat({ onClose }: { onClose: () => void }) {
                 })}
                 onChange={(v) => {
                   setTier(Number(v));
+                  chosenModel.current = lineup[Number(v)].model;
                   setTierChosen(true);
                 }}
                 className="min-w-64"
               />
-            </label>
+            </div>
             <span className="ml-auto text-keryx-dim">
+              {h19 && !decision ? "up to " : ""}
               <span className="text-keryx-mid">{krx(cost)} KRX</span> per message
             </span>
           </div>
@@ -658,6 +822,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
                       )}
                       {m.id === active.messages[active.messages.length - 1].id &&
                         !m.decision &&
+                        !decision &&
                         looksTruncated(m) &&
                         (() => {
                           const ready = !sending && gateOpen && (miners ?? 0) > 0;
@@ -668,12 +833,13 @@ export function Chat({ onClose }: { onClose: () => void }) {
                               className={`btn-ghost mt-1 self-start px-3 py-1.5 text-xs ${ready ? "text-keryx-bright" : "text-keryx-dim"}`}
                               title="The answer looks cut at its token cap. This sends a follow-up with the conversation as context."
                             >
-                              Continue ↓ · {krx(cost)} KRX
+                              Continue ↓ · {krx(costFor({ question: CONTINUE_PROMPT }))} KRX
                             </button>
                           );
                         })()}
                       {m.id === active.messages[active.messages.length - 1].id &&
                         !m.decision &&
+                        !decision &&
                         !m.sources?.length &&
                         admitsNoKnowledge(m.answer ?? "") &&
                         (() => {
@@ -685,7 +851,7 @@ export function Chat({ onClose }: { onClose: () => void }) {
                               className={`btn-ghost mt-1 self-start px-3 py-1.5 text-xs ${ready ? "text-keryx-bright" : "text-keryx-dim"}`}
                               title="The answer says the model lacks current information. This asks the same question again with web results attached."
                             >
-                              Search the web and ask again · {krx(cost)} KRX
+                              Search the web and ask again · {krx(costFor({ question: m.question, retryWeb: true }))} KRX
                             </button>
                           );
                         })()}
@@ -725,8 +891,19 @@ export function Chat({ onClose }: { onClose: () => void }) {
                   No miner is serving {model.model} right now. Pick another model or try again in a moment.
                 </div>
               )}
-              {!hasFunds && <div className="text-xs text-keryx-error">Balance too low: a message costs {krx(cost)} KRX.</div>}
+              {!hasFunds && <div className="text-xs text-keryx-error">Balance too low: a message costs {h19 && !decision ? "up to " : ""}{krx(cost)} KRX.</div>}
               {error && <div className="break-words text-xs text-keryx-error">{error}</div>}
+              {priceAsk && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-keryx-warn" role="alertdialog">
+                  This message costs {krx(priceAsk.cost)} KRX, more than the {krx(priceAsk.shown)} KRX shown.
+                  <button className="btn-primary px-3 py-1.5 text-xs" onClick={() => answerPrice(true)}>
+                    Send it
+                  </button>
+                  <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => answerPrice(false)}>
+                    Cancel
+                  </button>
+                </div>
+              )}
               {decision && (
                 <div className="flex flex-col gap-2 text-xs text-keryx-dim">
                   <div className="flex flex-wrap items-center gap-2">
