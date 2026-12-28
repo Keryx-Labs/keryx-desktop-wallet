@@ -22,8 +22,11 @@ function normalize(text: string): string {
   return asciiDigits(text.normalize("NFKD")).replace(/\p{M}/gu, "").toLowerCase().replace(/ß/g, "ss");
 }
 
+// Only inside words that hold a letter: a plain number is data, not a disguised word.
 function deLeet(text: string): string {
-  return text.replace(/[013457@$!]/g, (c) => LEET[c]).replace(/(\p{L})\1{2,}/gu, "$1$1");
+  return text
+    .replace(/[\p{L}013457@$!]+/gu, (w) => (/\p{L}/u.test(w) ? w.replace(/[013457@$!]/g, (c) => LEET[c]) : w))
+    .replace(/(\p{L})\1{2,}/gu, "$1$1");
 }
 
 const MINOR_ALWAYS = [
